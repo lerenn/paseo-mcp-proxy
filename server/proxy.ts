@@ -1,6 +1,7 @@
 import { setTimeout, clearTimeout } from "node:timers";
 import type { AgentToolDefinition } from "@getpaseo/plugin/server";
 import { z } from "zod";
+import type { CallToolResult } from "@modelcontextprotocol/sdk/types.js";
 import { toolPrefix, toolName, type Row } from "../shared/contracts";
 import { EnvironmentError } from "./environment";
 import { Connection } from "./connection";
@@ -18,6 +19,8 @@ export class ProxyRuntime {
       return this.store.load("").oauthCallback;
     } catch {}
   });
+  // The upstream result behind each agent tool result, for clients that speak MCP themselves.
+  upstream = new WeakMap<object, CallToolResult>();
   constructor(readonly store: Store) {
     this.projects = store.trustedProjects();
   }
@@ -149,11 +152,13 @@ export class ProxyRuntime {
         signal,
       });
       this.log(scope, c.d.name, tool + (response.isError ? " failed" : " succeeded") + (via && " via " + via));
-      return {
+      const result = {
         text: JSON.stringify(response.content),
         structuredContent: response.structuredContent,
         isError: !!response.isError,
       };
+      if (Array.isArray(response.content)) this.upstream.set(result, response as CallToolResult);
+      return result;
     } catch (error) {
       c.checkAuthentication(error);
       this.log(scope, c.d.name, tool + " failed" + (via && " via " + via));
