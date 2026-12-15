@@ -8,10 +8,13 @@ import { read, change, attention, signInCard } from "./shared/contracts";
 import { Store, digest } from "./server/store";
 import { ProxyRuntime } from "./server/proxy";
 import { agentTools, type Capabilities } from "./server/tools";
+import { Endpoint } from "./server/endpoint";
 
 export default function contribute(server: PluginServerContext) {
-  const store = new Store(process.env.PASEO_HOME || join(homedir(), ".paseo"));
+  const home = process.env.PASEO_HOME || join(homedir(), ".paseo");
+  const store = new Store(home);
   const rt = new ProxyRuntime(store);
+  const endpoint = new Endpoint(rt, join(home, "plugin-data/lerenn/paseo-mcp-proxy/endpoint.key"));
   let last = 0;
   let unnamedKeys: Record<string, string> = {};
   let projectNames: Record<string, string> = {};
@@ -32,8 +35,12 @@ export default function contribute(server: PluginServerContext) {
     }
     last = Date.now();
   }
-  rt.reconcile("", true);
-  const timer = setInterval(() => rt.reconcile("", true), 3000);
+  const tick = () => {
+    rt.reconcile("", true);
+    endpoint.sync();
+  };
+  tick();
+  const timer = setInterval(tick, 3000);
   server.addHook("workspace.create.after", async (_event, { paseo }) => {
     last = 0;
     await discover(paseo);
@@ -157,6 +164,7 @@ export default function contribute(server: PluginServerContext) {
   server.handle(change, apply);
   return () => {
     clearInterval(timer);
+    endpoint.close();
     rt.close();
   };
 }

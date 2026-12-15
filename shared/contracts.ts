@@ -111,6 +111,15 @@ export const config = z
     oauthCallback: oauthCallback.optional(),
     // Global config only: gives agents tools to manage MCPs.
     agentTools: z.boolean().optional(),
+    // Global only: serves the global MCPs to local clients over Streamable HTTP on 127.0.0.1.
+    endpoint: z
+      .strictObject({
+        port: z.number().int().min(1024).max(65535),
+        keyFile: z.string().trim().min(1).optional(),
+        // Defaults to toolMode; "all" suits clients that discover tools by name or schema.
+        tools: z.enum(["all", "search"]).optional(),
+      })
+      .optional(),
   })
   .refine((v) => new Set(v.servers.map((s) => s.name)).size === v.servers.length);
 const row = z.object({
