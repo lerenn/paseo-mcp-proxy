@@ -41,18 +41,21 @@ export function SignInCard({ host, theme, item }: PluginTimelineItemProps<Data>)
   });
   const status = !query.data ? "" : (row?.status ?? "Removed");
   const connected = status === "Connected";
-  const waiting = status === "Signing in";
+  const waiting = status === "Signing in" && row?.signIn === url;
+  const replaced = status === "Signing in" && !waiting;
   const retry = status === "Sign in required";
   const text = connected
     ? "Connected · " + row!.tools.length + (row!.tools.length === 1 ? " tool" : " tools")
     : waiting
       ? "Waiting for you to sign in"
-      : retry
-        ? "The link expired or sign-in failed"
-        : status === "Removed"
-          ? "This MCP was removed"
-          : status;
-  const tone = connected ? c.statusSuccess : waiting || !status ? c.foregroundMuted : c.statusWarning;
+      : replaced
+        ? "A newer sign-in link replaced this one"
+        : retry
+          ? "The link expired or sign-in failed"
+          : status === "Removed"
+            ? "This MCP was removed"
+            : status;
+  const tone = connected ? c.statusSuccess : waiting || replaced || !status ? c.foregroundMuted : c.statusWarning;
   const button = (label: string, onPress: () => void) => (
     <Pressable
       accessibilityRole="button"

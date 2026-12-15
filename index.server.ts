@@ -1,9 +1,10 @@
+import { randomUUID } from "node:crypto";
 import { homedir } from "node:os";
 import { join, sep } from "node:path";
 import type { PluginServerContext } from "@getpaseo/plugin/server";
 import type { PaseoApi } from "@getpaseo/client";
 import type { RpcInput } from "@getpaseo/plugin";
-import { read, change, attention } from "./shared/contracts";
+import { read, change, attention, signInCard } from "./shared/contracts";
 import { Store, digest } from "./server/store";
 import { ProxyRuntime } from "./server/proxy";
 import { agentTools, type Capabilities } from "./server/tools";
@@ -54,6 +55,21 @@ export default function contribute(server: PluginServerContext) {
     rt.projects.add(w.projectRootPath);
     return w.projectRootPath;
   }
+  // A card appended during a turn folds into the collapsed tool calls, so cards wait for the turn to end.
+  const cards = new Map<string, Map<string, { scope: string; name: string; title: string; url: string }>>();
+  function card(agentId: string, data: { scope: string; name: string; title: string; url: string }) {
+    if (!cards.has(agentId)) cards.set(agentId, new Map());
+    cards.get(agentId)!.set(data.scope + "\n" + data.name, data);
+  }
+  server.addHook("agent.turn.after", async ({ agent }, { paseo }) => {
+    const pending = cards.get(agent.id);
+    cards.delete(agent.id);
+    for (const data of pending?.values() ?? [])
+      await paseo.agents
+        .ref(agent.id)
+        .timeline.append({ type: "plugin", id: randomUUID(), kind: signInCard.kind, version: signInCard.version, data })
+        .catch(() => {});
+  });
   server.addHook("agent.open.before", async ({ request }, { paseo }) => {
     if (request.purpose === "history") return;
     const scope = await scopeOf(request, paseo);
@@ -61,7 +77,7 @@ export default function contribute(server: PluginServerContext) {
     const taken = new Set(request.tools.map((t) => t.name));
     // Older hosts send no capabilities and always deliver attached tools.
     const capabilities = (request as { capabilities?: Capabilities }).capabilities;
-    const managed = agentsManage(request) ? agentTools({ rt, store, apply, scopeOf }, taken, capabilities) : [];
+    const managed = agentsManage(request) ? agentTools({ rt, store, apply, scopeOf, card }, taken, capabilities) : [];
     const { tools, instructions } = await rt.session(scope, taken);
     return {
       ...request,

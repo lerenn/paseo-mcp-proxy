@@ -1,4 +1,3 @@
-import { randomUUID } from "node:crypto";
 import { setTimeout, clearTimeout } from "node:timers";
 import type { PaseoApi } from "@getpaseo/client";
 import type { RpcInput } from "@getpaseo/plugin";
@@ -18,6 +17,7 @@ type Runtime = {
   store: Store;
   apply: (input: RpcInput<typeof change>) => Promise<{ url?: string }>;
   scopeOf: (agent: Agent, paseo: PaseoApi) => Promise<string | undefined>;
+  card: (agentId: string, data: z.infer<typeof signInCard.schema>) => void;
 };
 const mcp = z.string().describe("MCP ID, as returned by mcp_proxy_list");
 
@@ -66,7 +66,7 @@ function next(r?: Row) {
 }
 
 export function agentTools(runtime: Runtime, taken: Set<string>, capabilities?: Capabilities) {
-  const { rt, store, apply, scopeOf } = runtime;
+  const { rt, store, apply, scopeOf, card } = runtime;
   if (capabilities?.tools === false) return [];
   // Every change goes through the same handler as the MCP Proxy screen, and lands in Activity.
   async function run(
@@ -182,8 +182,8 @@ export function agentTools(runtime: Runtime, taken: Set<string>, capabilities?: 
       name: "mcp_proxy_sign_in",
       title: "Sign in to an MCP",
       description:
-        "Start the browser sign-in of an MCP. Shows the user a card in this chat with a button that opens the " +
-        "sign-in page, and returns the link. The card turns to connected when sign-in completes. The link " +
+        "Start the browser sign-in of an MCP and return the link. When this turn ends, the user gets a card in " +
+        "this chat with a button that opens the sign-in page. The card turns to connected when sign-in completes. The link " +
         "expires in five minutes.",
       input: z.object({ name: mcp }),
       execute: ({ name }, { agent, paseo }) =>
@@ -197,26 +197,13 @@ export function agentTools(runtime: Runtime, taken: Set<string>, capabilities?: 
           });
           if (!url) throw Error("No sign-in page");
           const title = row.server.displayName ?? name;
-          const card = await paseo.agents
-            .ref(agent.id)
-            .timeline.append({
-              type: "plugin",
-              id: randomUUID(),
-              kind: signInCard.kind,
-              version: signInCard.version,
-              data: { scope: row.scope, name, title, url },
-            })
-            .then(
-              () => true,
-              () => false,
-            );
+          card(agent.id, { scope: row.scope, name, title, url });
           return {
             scope: row.scope,
             name,
             done: "Sign-in started",
             text:
-              (card ? "The user has a card in this chat that opens the sign-in page. " : "") +
-              "Sign-in page for " +
+              "When this turn ends, the user gets a card in this chat that opens the sign-in page. Sign-in page for " +
               title +
               ": " +
               url +

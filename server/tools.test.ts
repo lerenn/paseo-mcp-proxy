@@ -102,7 +102,8 @@ function plugin() {
       return tool.execute(tool.input.parse(input), ctx as never);
     }
     const rpc = (contract: unknown, input: unknown) => handlers.get(contract)!(input, ctx);
-    return { dir, store, open, call, cards, rpc };
+    const turnEnd = () => hooks.get("agent.turn.after")!({ agent, turnId: "turn" }, ctx);
+    return { dir, store, open, call, cards, rpc, turnEnd };
   });
 }
 const names = (tools: AgentToolDefinition[]) => tools.map((t) => t.name).filter((n) => n.startsWith("mcp_proxy_"));
@@ -129,7 +130,7 @@ it("attaches the management tools only when the global config opts in", async ()
 });
 
 it("adds an OAuth MCP, signs in through the chat card and calls its tools", async () => {
-  const { store, open, call, cards, rpc } = await plugin();
+  const { store, open, call, cards, rpc, turnEnd } = await plugin();
   store.write("", { servers: [], disabled: [], agentTools: true });
   const target = await oauthMcp();
   let tools = await open();
@@ -146,6 +147,10 @@ it("adds an OAuth MCP, signs in through the chat card and calls its tools", asyn
 
   const started = await call(tools, "mcp_proxy_sign_in", { name: "acme-docs" });
   expect(started.isError).toBeFalsy();
+  // The card waits for the turn to end, so it isn't folded into the tool calls.
+  expect(cards).toEqual([]);
+  await call(tools, "mcp_proxy_sign_in", { name: "acme-docs" });
+  await turnEnd();
   expect(cards).toEqual([
     {
       id: "agent-1234567",
@@ -158,10 +163,14 @@ it("adds an OAuth MCP, signs in through the chat card and calls its tools", asyn
     },
   ]);
   const url = new URL((cards[0] as { item: { data: { url: string } } }).item.data.url);
-  expect(started.text).toContain(url.href);
+  expect(started.text).not.toContain(url.href);
+  await turnEnd();
+  expect(cards).toHaveLength(1);
   // The card reads its status through the screen's RPC.
   const status = async () => (await rpc(read, { scope: "" })).rows[0];
   expect((await status()).status).toBe("Signing in");
+  // Only the card with the current link offers it.
+  expect((await status()).signIn).toBe(url.href);
   const callback = url.searchParams.get("redirect_uri") + "?code=ok&state=" + url.searchParams.get("state");
   expect(await (await fetch(callback)).text()).toContain("Connected");
   await expect.poll(async () => (await status()).status).toBe("Connected");
@@ -177,12 +186,13 @@ it("adds an OAuth MCP, signs in through the chat card and calls its tools", asyn
 });
 
 it("finishes a sign-in from a pasted callback and rejects a wrong one", async () => {
-  const { store, open, call, cards, rpc } = await plugin();
+  const { store, open, call, cards, rpc, turnEnd } = await plugin();
   store.write("", { servers: [], disabled: [], agentTools: true });
   const target = await oauthMcp();
   const tools = await open();
   await call(tools, "mcp_proxy_save", { server: { name: "acme-docs", transport: "http", target, auth: "oauth" } });
   await call(tools, "mcp_proxy_sign_in", { name: "acme-docs" });
+  await turnEnd();
   const url = new URL((cards[0] as { item: { data: { url: string } } }).item.data.url);
   const callback = url.searchParams.get("redirect_uri") + "?code=ok&state=";
   const wrong = await call(tools, "mcp_proxy_finish_sign_in", { name: "acme-docs", callback: callback + "wrong" });

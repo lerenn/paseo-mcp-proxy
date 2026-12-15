@@ -80,6 +80,7 @@ const row = z.object({
   disabled: z.boolean(),
   status: z.string(),
   tools: z.array(z.string()),
+  signIn: z.string().optional(),
 });
 export type Row = z.infer<typeof row>;
 export const attention = defineRpc({
