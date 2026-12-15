@@ -18,6 +18,7 @@ import {
   change,
   read,
   definition,
+  callbackUrl,
   instructionLimit,
   mcpId,
   type Definition,
@@ -87,9 +88,16 @@ export function McpProxyScreen({ theme, layout, host, navigation }: PluginScreen
   const [compact, setCompact] = useState(false);
   const [titleHeight, setTitleHeight] = useState(34);
   const [projectsOpen, setProjectsOpen] = useState(false);
+  const [search, setSearch] = useState("");
   const [scope, setScope] = useState("");
   const [edit, setEdit] = useState<{ row?: Row; d: Definition }>();
   const [args, setArgs] = useState("");
+  const [clientId, setClientId] = useState<string>();
+  const [clientSecret, setClientSecret] = useState<string | null>("");
+  const [port, setPort] = useState("43127");
+  const [keyEnv, setKeyEnv] = useState<string>();
+  const [secretEnv, setSecretEnv] = useState<string>();
+  const [childEnv, setChildEnv] = useState("");
   const [key, setKey] = useState("");
   const [error, setError] = useState("");
   const [browserMenu, setBrowserMenu] = useState("");
@@ -153,6 +161,9 @@ export function McpProxyScreen({ theme, layout, host, navigation }: PluginScreen
     setProjectsOpen(false);
     setEdit(undefined);
     setKey("");
+    setClientSecret("");
+    setClientId(undefined);
+    setPort("43127");
     setError("");
     setConfirm("");
   }
@@ -179,6 +190,10 @@ export function McpProxyScreen({ theme, layout, host, navigation }: PluginScreen
     },
   });
   const rows = data?.rows ?? [];
+  const term = search.trim().toLowerCase();
+  const matches = rows.filter(
+    ({ server }) => !term || [server.displayName, server.name].some((value) => value?.toLowerCase().includes(term)),
+  );
   const overridden = (r: Row) => rows.some((p) => p.scope && p.server.name === r.server.name);
   const hidden = (r: Row) => !r.scope && !!scope && (data?.disabled.includes(r.server.name) || overridden(r));
   const c = theme.colors;
@@ -299,6 +314,11 @@ export function McpProxyScreen({ theme, layout, host, navigation }: PluginScreen
       disabledTools: [],
       disabled: false,
     };
+    setKeyEnv(d.keyEnv);
+    setSecretEnv(d.oauthClient?.secretEnv);
+    setChildEnv(d.env ? JSON.stringify(d.env) : "");
+    setClientId(d.oauthClient?.id);
+    setPort(String(d.oauthClient?.port ?? 43127));
     setArgs(JSON.stringify(d.args));
     setEdit({ row, d });
     setTab("servers");
@@ -315,6 +335,7 @@ export function McpProxyScreen({ theme, layout, host, navigation }: PluginScreen
       return setError("An MCP with ID " + d.name + " already exists here. Choose a different display name.");
     if (
       d.auth === "key" &&
+      keyEnv === undefined &&
       !key &&
       (!edit?.row?.id ||
         edit.row.status === "Key required" ||
@@ -323,20 +344,52 @@ export function McpProxyScreen({ theme, layout, host, navigation }: PluginScreen
         edit.row.status === "Sign in required")
     )
       return setError("Enter an API key.");
+    const manual = d.auth === "oauth" && clientId !== undefined;
+    if (manual && (!/^\d+$/.test(port) || Number(port) < 1024 || Number(port) > 65535))
+      return setError("Enter a callback port from 1024 to 65535.");
+    let env;
+    if (d.transport === "stdio" && childEnv.trim()) {
+      try {
+        env = JSON.parse(childEnv);
+      } catch {
+        return setError("Enter environment variables as a JSON object.");
+      }
+    }
+    const keyRef = d.auth === "key" ? keyEnv : undefined;
     let parsed;
     try {
-      parsed = definition.safeParse({ ...d, args: d.transport === "stdio" ? JSON.parse(args) : [] });
+      parsed = definition.safeParse({
+        ...d,
+        keyEnv: keyRef,
+        env,
+        oauthClient: manual ? { id: clientId, port: Number(port), secretEnv } : undefined,
+        args: d.transport === "stdio" ? JSON.parse(args) : [],
+      });
     } catch {
       return setError("Enter arguments as a JSON array of strings.");
     }
     if (!parsed.success) return setError(parsed.error.issues[0].message);
-    mutation.mutate({ scope, action: "save", name: d.name, id: edit?.row?.id || undefined, server: parsed.data, key });
+    mutation.mutate({
+      scope,
+      action: "save",
+      name: d.name,
+      id: edit?.row?.id || undefined,
+      server: parsed.data,
+      key: d.auth === "key" && keyRef === undefined ? key : undefined,
+      clientSecret:
+        manual && secretEnv === undefined
+          ? clientSecret === null
+            ? null
+            : clientSecret.trim() || undefined
+          : undefined,
+    });
   }
   function serverCard(r: Row) {
     const s = r.server;
     const local = r.scope === scope;
-    const action = (action: "trust" | "connect" | "login" | "remove" | "hide" | "restore" | "disable" | "enable") =>
-      mutation.mutate({ scope, action, id: r.id, name: s.name });
+    const action = (
+      action: "trust" | "disconnect" | "connect" | "login" | "remove" | "hide" | "restore" | "disable" | "enable",
+    ) => mutation.mutate({ scope, action, id: r.id, name: s.name });
     const menu = browserMenu === r.id;
     const login = (browser: "default" | "paseo") => {
       setBrowserMenu("");
@@ -388,7 +441,7 @@ export function McpProxyScreen({ theme, layout, host, navigation }: PluginScreen
           <>
             {label(JSON.stringify(s, null, 2))}
             {label(
-              "Trust allows this definition to run on the Paseo daemon. Review the destination, command and arguments.",
+              "Trust lets this MCP use the referenced daemon variables. Review the destination, command, arguments and project MCP Proxy .env before trusting.",
             )}
             {button("Trust this definition", () => action("trust"), true)}
           </>
@@ -399,6 +452,8 @@ export function McpProxyScreen({ theme, layout, host, navigation }: PluginScreen
               <View style={line}>
                 {r.disabled ? (
                   button("Enable", () => action("enable"), true)
+                ) : r.status === "Disconnected" ? (
+                  button("Reconnect", () => action("connect"), true)
                 ) : (
                   <>
                     {(s.auth === "oauth" ||
@@ -477,6 +532,8 @@ export function McpProxyScreen({ theme, layout, host, navigation }: PluginScreen
                         ["Key required", "API key required"].includes(r.status),
                       )}
                     {button("Reconnect", () => action("connect"))}
+                    {(r.status === "Connected" || r.status.includes("retrying")) &&
+                      button("Disconnect", () => action("disconnect"), false, true)}
                   </>
                 )}
               </View>
@@ -636,6 +693,7 @@ export function McpProxyScreen({ theme, layout, host, navigation }: PluginScreen
         </ScrollView>
       </View>
       <ScrollView
+        key={tab}
         style={{ flex: 1 }}
         contentContainerStyle={{
           padding: pad,
@@ -649,6 +707,41 @@ export function McpProxyScreen({ theme, layout, host, navigation }: PluginScreen
           {tab === "servers" && !edit && (
             <View style={{ ...line, justifyContent: "space-between" }}>
               <View style={line}>{sortControls}</View>
+              <View
+                style={{
+                  ...line,
+                  flexWrap: "nowrap",
+                  flexGrow: 1,
+                  flexBasis: 210,
+                  marginHorizontal: 4,
+                  paddingHorizontal: 12,
+                  borderRadius: 20,
+                  borderWidth: 1,
+                  borderColor: c.border,
+                }}
+              >
+                <Icon name="Search" size={16} color={c.foregroundMuted} />
+                <TextInput
+                  accessibilityLabel="Search MCPs"
+                  placeholder="Search MCPs…"
+                  placeholderTextColor={c.foregroundMuted}
+                  autoCapitalize="none"
+                  autoCorrect={false}
+                  value={search}
+                  onChangeText={setSearch}
+                  style={{ flex: 1, minWidth: 0, height: 36, color: c.foreground, fontSize: 14 }}
+                />
+                {search.length > 0 && (
+                  <Pressable
+                    accessibilityRole="button"
+                    accessibilityLabel="Clear search"
+                    hitSlop={8}
+                    onPress={() => setSearch("")}
+                  >
+                    <Icon name="X" size={16} color={c.foregroundMuted} />
+                  </Pressable>
+                )}
+              </View>
               <View
                 style={{
                   marginLeft: "auto",
@@ -734,6 +827,7 @@ export function McpProxyScreen({ theme, layout, host, navigation }: PluginScreen
                         onPress={() => {
                           reset();
                           setScope(r.scope);
+                          setSearch(r.server.displayName ?? r.server.name);
                           setTab("servers");
                         }}
                         style={{ ...tableRow, borderTopWidth: 1, borderTopColor: c.border }}
@@ -814,7 +908,13 @@ export function McpProxyScreen({ theme, layout, host, navigation }: PluginScreen
                       () => {
                         if (transport === d.transport) return;
                         if (transport !== "stdio" && d.transport !== "stdio") return patch({ transport });
+                        setKeyEnv(undefined);
+                        setSecretEnv(undefined);
+                        setChildEnv("");
                         setKey("");
+                        setClientSecret("");
+                        setClientId(undefined);
+                        setPort("43127");
                         patch({ transport, target: "", auth: transport === "stdio" ? "none" : "auto" });
                       },
                       d.transport === transport,
@@ -825,6 +925,13 @@ export function McpProxyScreen({ theme, layout, host, navigation }: PluginScreen
               {d.transport === "auto" && label("Try Streamable HTTP first, then legacy SSE at the same URL.")}
               {field(d.transport === "stdio" ? "Command" : "MCP URL", d.target, (target) => patch({ target }))}
               {d.transport === "stdio" && field("Arguments · JSON array", args, setArgs)}
+              {d.transport === "stdio" && field("Child environment · optional JSON object", childEnv, setChildEnv)}
+              {label(
+                d.transport === "stdio"
+                  ? 'Use ${NAME} in commands, arguments or environment values. Example: {"TOKEN":"${MCP_TOKEN}"}'
+                  : "Use ${NAME} in URLs or OAuth client IDs. Keep credentials out of URLs.",
+              )}
+              {label("Variables resolve on the daemon, then in the project and global MCP Proxy .env files.")}
               <View style={{ gap: 6 }}>
                 <View style={{ ...line, justifyContent: "space-between" }}>
                   {label("Agent instructions · optional")}
@@ -862,14 +969,84 @@ export function McpProxyScreen({ theme, layout, host, navigation }: PluginScreen
               {d.auth === "key" && (
                 <>
                   {field(
-                    d.transport === "stdio" ? "Environment variable" : "Header · Authorization uses Bearer",
+                    d.transport === "stdio" ? "Child variable name" : "Header · Authorization uses Bearer",
                     d.header,
                     (header) => patch({ header }),
                   )}
-                  {field("API key · leave blank to keep an existing key for this endpoint", key, setKey, true)}
+                  <View style={line}>
+                    {button("Stored key", () => setKeyEnv(undefined), keyEnv === undefined)}
+                    {button(
+                      "Environment variable",
+                      () => {
+                        setKey("");
+                        setKeyEnv(keyEnv ?? "");
+                      },
+                      keyEnv !== undefined,
+                    )}
+                  </View>
+                  {keyEnv !== undefined
+                    ? field("API key variable name", keyEnv, setKeyEnv)
+                    : field("API key · leave blank to keep an existing key for this endpoint", key, setKey, true)}
                 </>
               )}
-              {d.auth === "oauth" && label("Save, then choose a browser from Sign in.")}
+              {d.auth === "oauth" && (
+                <>
+                  <View style={line}>
+                    {button(
+                      "Automatic registration",
+                      () => {
+                        setClientId(undefined);
+                        setClientSecret("");
+                      },
+                      clientId === undefined,
+                    )}
+                    {button("Manual client", () => setClientId(clientId ?? ""), clientId !== undefined)}
+                  </View>
+                  {clientId !== undefined && (
+                    <>
+                      {field("Client ID", clientId, setClientId)}
+                      <View style={line}>
+                        {button("Stored secret", () => setSecretEnv(undefined), secretEnv === undefined)}
+                        {button(
+                          "Environment variable",
+                          () => {
+                            setClientSecret("");
+                            setSecretEnv(secretEnv ?? "");
+                          },
+                          secretEnv !== undefined,
+                        )}
+                      </View>
+                      {secretEnv !== undefined
+                        ? field("Client secret variable name", secretEnv, setSecretEnv)
+                        : field(
+                            "Client secret · optional, stored only on this daemon",
+                            clientSecret ?? "",
+                            setClientSecret,
+                            true,
+                          )}
+                      {secretEnv === undefined &&
+                        edit.row?.id &&
+                        edit.row.scope === scope &&
+                        edit.row.server.oauthClient && (
+                          <View style={line}>
+                            {label(
+                              clientSecret === null
+                                ? "Saved secret will be cleared on save."
+                                : "Leave blank to keep the secret for the same client and endpoint.",
+                            )}
+                            {button(clientSecret === null ? "Undo" : "Clear saved secret", () =>
+                              setClientSecret(clientSecret === null ? "" : null),
+                            )}
+                          </View>
+                        )}
+                      {field("Callback port", port, setPort)}
+                      {label("Register this redirect URL with your provider")}
+                      {label(callbackUrl(Number(port)), true)}
+                    </>
+                  )}
+                  {label("Save, then choose a browser from Sign in.")}
+                </>
+              )}
               {!!scope && label("Saving trusts this definition. Keep secrets out of the URL and arguments.")}
               <View
                 style={{
@@ -907,9 +1084,10 @@ export function McpProxyScreen({ theme, layout, host, navigation }: PluginScreen
               </View>
             </View>
           )}
-          {!edit && tab === "servers" && [...rows].sort(compareRows).map(serverCard)}
+          {!edit && tab === "servers" && data && term && !matches.length && label("No matching MCPs.")}
+          {!edit && tab === "servers" && matches.sort(compareRows).map(serverCard)}
           {!edit && tab === "servers" && (
-            <View style={{ marginTop: rows.length ? 16 : 0 }}>{button("Add MCP", () => editor(), true)}</View>
+            <View style={{ marginTop: matches.length ? 16 : 0 }}>{button("Add MCP", () => editor(), true)}</View>
           )}
           {tab === "activity" &&
             (data?.activity.length
@@ -972,6 +1150,7 @@ export function McpProxyScreen({ theme, layout, host, navigation }: PluginScreen
                       if (!selected) {
                         reset();
                         setScope(value);
+                        setSearch("");
                       }
                     }}
                     style={({ pressed }) => ({

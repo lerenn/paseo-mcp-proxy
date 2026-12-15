@@ -1,5 +1,5 @@
 import { afterEach, expect, it } from "vitest";
-import { mkdtempSync, rmSync, readFileSync } from "node:fs";
+import { writeFileSync, symlinkSync, mkdtempSync, rmSync, readFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createServer } from "node:http";
@@ -78,7 +78,11 @@ it.each([
     auth: "key",
     instructions: "Use for shared docs.",
   });
-  store.secret("", d).key = "fixture";
+  if (mode === "auto") {
+    d.keyEnv = "PROXY_TEST_KEY";
+    process.env.PROXY_TEST_KEY = "fixture";
+    cleanup.push(() => delete process.env.PROXY_TEST_KEY);
+  } else store.secret("", d).key = "fixture";
   store.write("", { servers: [d], disabled: [] });
   const {
     tools: [tool],
@@ -129,6 +133,12 @@ it("requires trust before starting stdio and revokes tools on file changes", asy
   } = await rt.session(scope, new Set());
   expect((await tool.execute({}, context)).text).toContain(scope);
   expect((await rt.session(scope, new Set())).instructions[0]).toContain("Project only.");
+  store.setDisconnected(scope, d, true);
+  expect((await tool.execute({}, context)).isError).toBe(true);
+  expect(rt.connections.size).toBe(0);
+  expect((await rt.session(scope, new Set())).tools).toHaveLength(0);
+  store.setDisconnected(scope, d, false);
+  expect((await rt.session(scope, new Set())).tools).toHaveLength(1);
   store.setDisabled(scope, d, true);
   expect((await rt.session(scope, new Set())).instructions).toEqual([]);
   store.setDisabled(scope, d, false);
@@ -136,79 +146,116 @@ it("requires trust before starting stdio and revokes tools on file changes", asy
   expect((await tool.execute({}, context)).isError).toBe(true);
   expect(rt.connections.size).toBe(0);
 });
-it.each(["browser", "manual"])("completes OAuth with a validated %s callback and PKCE", async (mode) => {
-  const { store, rt } = setup();
-  let revoked = false;
-  let origin = "";
-  let challenge = "";
-  origin = await listen(
-    createServer(async (req, res) => {
-      res.setHeader("content-type", "application/json");
-      if (req.url?.includes("oauth-protected-resource"))
-        res.end(JSON.stringify({ resource: origin, authorization_servers: [origin] }));
-      else if (req.url?.includes("well-known"))
-        res.end(
-          JSON.stringify({
-            issuer: origin,
-            authorization_endpoint: origin + "/authorize",
-            token_endpoint: origin + "/token",
-            registration_endpoint: origin + "/register",
-            response_types_supported: ["code"],
-            code_challenge_methods_supported: ["S256"],
-          }),
-        );
-      else if (req.url === "/register") {
-        let body = "";
-        for await (const part of req) body += part;
-        res.end(JSON.stringify({ ...JSON.parse(body), client_id: "client" }));
-      } else if (req.url === "/token") {
-        let body = "";
-        for await (const part of req) body += part;
-        const form = new URLSearchParams(body);
-        if (form.get("refresh_token") === "refresh") {
-          if (revoked) {
-            res.writeHead(400).end(JSON.stringify({ error: "invalid_grant" }));
+it.each(["browser", "manual", "registered", "public", "environment"])(
+  "completes OAuth with a validated %s callback and PKCE",
+  async (mode) => {
+    const { store, rt } = setup();
+    const fixed = mode === "environment" || mode === "registered" || mode === "public";
+    const supplied = mode === "environment" || mode === "registered" ? "example-secret" : undefined;
+    const forms: URLSearchParams[] = [];
+    let revoked = false;
+    let origin = "";
+    let challenge = "";
+    origin = await listen(
+      createServer(async (req, res) => {
+        res.setHeader("content-type", "application/json");
+        if (req.url?.includes("oauth-protected-resource"))
+          res.end(JSON.stringify({ resource: origin, authorization_servers: [origin] }));
+        else if (req.url?.includes("well-known"))
+          res.end(
+            JSON.stringify({
+              issuer: origin,
+              authorization_endpoint: origin + "/authorize",
+              token_endpoint: origin + "/token",
+              registration_endpoint: fixed ? undefined : origin + "/register",
+              token_endpoint_auth_methods_supported: fixed ? ["client_secret_post", "none"] : undefined,
+              response_types_supported: ["code"],
+              code_challenge_methods_supported: ["S256"],
+            }),
+          );
+        else if (req.url === "/register") {
+          let body = "";
+          for await (const part of req) body += part;
+          res.end(JSON.stringify({ ...JSON.parse(body), client_id: "client" }));
+        } else if (req.url === "/token") {
+          let body = "";
+          for await (const part of req) body += part;
+          const form = new URLSearchParams(body);
+          forms.push(form);
+          if (form.get("refresh_token") === "refresh") {
+            if (revoked) {
+              res.writeHead(400).end(JSON.stringify({ error: "invalid_grant" }));
+              return;
+            }
+            res.end(JSON.stringify({ access_token: "renewed", token_type: "Bearer" }));
             return;
           }
-          res.end(JSON.stringify({ access_token: "renewed", token_type: "Bearer" }));
-          return;
-        }
-        const verifier = form.get("code_verifier")!;
-        const { createHash } = await import("node:crypto");
-        challenge = createHash("sha256").update(verifier).digest("base64url");
-        res.end(JSON.stringify({ access_token: "token", token_type: "Bearer", refresh_token: "refresh" }));
-      } else res.writeHead(401, { "www-authenticate": "Bearer" }).end();
-    }),
-  );
-  const d = definition.parse({
-    target: origin,
-    name: "auth",
-    auth: mode === "manual" ? "auto" : "oauth",
-    transport: "http",
-  });
-  const login = new Login(store.secret("", d), () => store.persist());
-  cleanup.push(() => login.close());
-  const url = new URL(await login.begin(origin, () => {}));
-  const callback = url.searchParams.get("redirect_uri") + "?code=ok&state=";
-  expect((await fetch(callback + "wrong")).status).toBe(400);
-  const valid = callback + url.searchParams.get("state");
-  if (mode === "manual") {
-    await expect(login.finish(callback + "wrong")).rejects.toThrow("Invalid");
-    await expect(login.finish(valid.replace("127.0.0.1", "example.org"))).rejects.toThrow("Invalid");
-    expect(await login.finish(valid)).toBe(true);
-  } else expect(await (await fetch(valid)).text()).toContain("Connected");
-  await expect(login.finish(valid)).rejects.toThrow("Invalid");
-  expect(login.tokens()?.refresh_token).toBe("refresh");
-  expect(challenge).toBe(url.searchParams.get("code_challenge"));
-  expect(await auth(login, { serverUrl: origin })).toBe("AUTHORIZED");
-  expect(login.tokens()?.access_token).toBe("renewed");
-  expect(login.tokens()?.refresh_token).toBe("refresh");
-  revoked = true;
-  store.write("", { servers: [d], disabled: [] });
-  await rt.session("", new Set());
-  expect(rt.reconcile("").rows[0].status).toBe("Sign in required");
-  expect(rt.attentionCount()).toBe(1);
-});
+          const verifier = form.get("code_verifier")!;
+          const { createHash } = await import("node:crypto");
+          challenge = createHash("sha256").update(verifier).digest("base64url");
+          res.end(JSON.stringify({ access_token: "token", token_type: "Bearer", refresh_token: "refresh" }));
+        } else res.writeHead(401, { "www-authenticate": "Bearer" }).end();
+      }),
+    );
+    const d = definition.parse({
+      target: origin,
+      name: "auth",
+      auth: mode === "manual" ? "auto" : "oauth",
+      transport: "http",
+    });
+    if (fixed) {
+      const temp = createServer();
+      const port = Number(new URL(await listen(temp)).port);
+      await new Promise<void>((resolve) => temp.close(() => resolve()));
+      d.oauthClient = { id: "fixed", port };
+      if (mode === "environment") {
+        d.oauthClient = { id: "${MCP_FIXTURE_ID}", port, secretEnv: "MCP_FIXTURE_SECRET" };
+        store.write("", { servers: [d], disabled: [] });
+        writeFileSync(join(store.path(""), "..", ".env"), "MCP_FIXTURE_ID=fixed\nMCP_FIXTURE_SECRET=example-secret");
+      } else if (supplied) store.setClientSecret("", d, supplied);
+    }
+    const resolved = store.environment("").resolve(d);
+    const login = new Login(
+      store.secret("", d, resolved.server),
+      () => store.persist(),
+      resolved.server.oauthClient,
+      resolved.clientSecret,
+    );
+    cleanup.push(() => login.close());
+    const url = new URL(await login.begin(origin, () => {}));
+    if (fixed) {
+      expect(url.searchParams.get("client_id")).toBe("fixed");
+      expect(url.searchParams.get("redirect_uri")).toBe("http://localhost:" + d.oauthClient!.port + "/callback");
+      expect(url.href).not.toContain("example-secret");
+    }
+    const callback = url.searchParams.get("redirect_uri") + "?code=ok&state=";
+    expect((await fetch(callback + "wrong")).status).toBe(400);
+    const valid = callback + url.searchParams.get("state");
+    if (mode === "manual") {
+      await expect(login.finish(callback + "wrong")).rejects.toThrow("Invalid");
+      await expect(login.finish(valid.replace("127.0.0.1", "example.org"))).rejects.toThrow("Invalid");
+      expect(await login.finish(valid)).toBe(true);
+    } else expect(await (await fetch(valid)).text()).toContain("Connected");
+    await expect(login.finish(valid)).rejects.toThrow("Invalid");
+    expect(login.tokens()?.refresh_token).toBe("refresh");
+    expect(challenge).toBe(url.searchParams.get("code_challenge"));
+    expect(await auth(login, { serverUrl: origin })).toBe("AUTHORIZED");
+    expect(login.tokens()?.access_token).toBe("renewed");
+    expect(login.tokens()?.refresh_token).toBe("refresh");
+    if (fixed) {
+      expect(forms).toHaveLength(2);
+      for (const form of forms) {
+        expect(form.get("client_id")).toBe("fixed");
+        expect(form.get("client_secret")).toBe(supplied ?? null);
+      }
+    }
+    revoked = true;
+    store.write("", { servers: [d], disabled: [] });
+    await rt.session("", new Set());
+    expect(rt.reconcile("").rows[0].status).toBe("Sign in required");
+    expect(rt.attentionCount()).toBe(1);
+  },
+);
 it("generates valid and distinct Paseo names", () => {
   expect(toolName("linear", "list_issues")).toBe("linear_list_issues");
   expect(toolName("9-server", "A.B".repeat(50))).toMatch(/^[a-z][a-z0-9_]{0,63}$/);
@@ -319,6 +366,13 @@ it("counts sign-ins and persists local toggles through RPC without writing eithe
   const toggle = async (scope: string, action: string) =>
     handlers.get(change)!(change.input.parse({ scope, name: d.name, id: digest(scope, d), action }), ctx);
   expect(await count()).toBe(2);
+  await toggle(scope, "disconnect");
+  expect(new Store(dir).isDisconnected(scope, d)).toBe(true);
+  expect(await count()).toBe(1);
+  expect((await handlers.get(read)!({ scope }, ctx)).rows[1].status).toBe("Disconnected");
+  await toggle(scope, "connect");
+  expect(await count()).toBe(2);
+  expect(new Store(dir).isDisconnected(scope, d)).toBe(false);
   await toggle(scope, "disable");
   expect(await count()).toBe(1);
   expect(new Store(dir).isDisabled(scope, d)).toBe(true);
@@ -387,4 +441,81 @@ it("appends only the project guidance to the open hook and preserves other promp
   expect(result.appendSystemPrompt).toEqual(["Existing prompt", expect.stringContaining("Dev infrastructure only.")]);
   expect(result.appendSystemPrompt[1]).toContain("annie_dev_");
   expect(result.appendSystemPrompt[1]).toContain(result.tools[0].name);
+});
+
+it("isolates dotenv sources, rotates keys and never exposes resolved credentials", async () => {
+  const { store, rt, scope, dir } = setup();
+  const d = definition.parse({
+    name: "local",
+    transport: "stdio",
+    auth: "key",
+    header: "ACCESS_KEY",
+    keyEnv: "TEST_CREDENTIAL",
+    target: "${TEST_NODE}",
+    args: [
+      "-e",
+      `if(process.env.ACCESS_KEY!=="rotated-"+"value" ||process.env.EXTRA!=="pre-abc"||process.env.TEST_CREDENTIAL)process.exit(1);
+ require("node:readline").createInterface({input:process.stdin}).on("line",line=>{
+ const {id,method,params}=JSON.parse(line)
+ if(id==null)return
+ const result=method==="initialize"?{protocolVersion:params.protocolVersion,capabilities:{tools:{}},serverInfo:{name:"fixture",version:"1"}}:
+ {tools:[{name:"ready",inputSchema:{type:"object"}}]}
+ console.log(JSON.stringify({jsonrpc:"2.0",id,result}))
+ })`,
+      "${EXTRA_ARG}",
+    ],
+    env: { EXTRA: "pre-${TEST_EXTRA}" },
+  });
+  store.write("", { servers: [], disabled: [] });
+  store.write(scope, { servers: [d], disabled: [] });
+  const file = (root: string) => join(store.path(root), "..", ".env");
+  writeFileSync(file(""), "TEST_NODE=" + process.execPath + "\nEXTRA_ARG=abc\nTEST_EXTRA=xyz");
+  writeFileSync(file(scope), "TEST_EXTRA=abc");
+  expect(rt.reconcile(scope).rows[0].status).toBe("Trust required");
+  store.trust(store.approval(scope, d), scope);
+  expect(rt.reconcile(scope).rows[0].status).toContain("TEST_CREDENTIAL");
+  writeFileSync(file(scope), "TEST_EXTRA=abc\nTEST_CREDENTIAL=rotated-value");
+  expect((await rt.session(scope, new Set())).tools).toHaveLength(1);
+  expect(JSON.stringify(rt.reconcile(scope))).not.toContain("rotated-value");
+  expect(readFileSync(join(dir, "plugin-data/lerenn/paseo-mcp-proxy/private.json"), "utf8")).not.toContain(
+    "rotated-value",
+  );
+  const old = rt.connections.get(digest(scope, d));
+  writeFileSync(file(scope), "TEST_EXTRA=abc\nTEST_CREDENTIAL=next");
+  rt.reconcile(scope);
+  expect(rt.connections.get(digest(scope, d))).not.toBe(old);
+  writeFileSync(file(scope), "TEST_EXTRA=abc\nTEST_NODE=/other\nTEST_CREDENTIAL=next");
+  expect(rt.reconcile(scope).rows[0].status).toBe("Trust required");
+  expect(rt.connections.size).toBe(0);
+  rmSync(file(scope));
+  symlinkSync(file(""), file(scope));
+  expect(rt.reconcile(scope).rows[0].status).toContain("Cannot read");
+});
+
+it("prefers daemon variables and rejects invalid expanded URLs without showing values", () => {
+  const { store, scope } = setup();
+  const d = definition.parse({ name: "url", transport: "auto", target: "${PROXY_TEST_URL}" });
+  for (const root of ["", scope]) {
+    store.write(root, { servers: [], disabled: [] });
+    writeFileSync(
+      join(store.path(root), "..", ".env"),
+      "PROXY_TEST_URL=https://" + (root ? "project" : "global") + ".example.org",
+    );
+  }
+  expect(store.environment(scope).resolve(d).server.target).toContain("project.");
+  expect(store.environment("").resolve(d).server.target).toContain("global.");
+  process.env.PROXY_TEST_URL = "https://daemon.example.org";
+  cleanup.push(() => delete process.env.PROXY_TEST_URL);
+  expect(store.environment(scope).resolve(d).server.target).toContain("daemon.");
+  process.env.PROXY_TEST_URL = "https://secret@example.org";
+  expect(() => store.environment(scope).resolve(d)).toThrow("Invalid resolved MCP target");
+});
+it("never reuses saved tokens across resolved endpoints", () => {
+  const { store } = setup();
+  const d = definition.parse({ target: "${SERVICE_URL}", name: "service", transport: "http", auth: "oauth" });
+  const first = { ...d, target: "https://first.example.org" };
+  const second = { ...d, target: "https://second.example.org" };
+  store.setClientSecret("", d, "private", first);
+  expect(store.secret("", d, first).clientSecret).toBe("private");
+  expect(store.secret("", d, second).clientSecret).toBeUndefined();
 });

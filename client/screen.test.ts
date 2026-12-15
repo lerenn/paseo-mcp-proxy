@@ -121,6 +121,29 @@ it("sorts Overview by display name, scope, status and numeric tool count", () =>
   press("Sort by Status");
   expect(first()).toContain("demo");
 });
+it("prefills MCP search from Overview and supports clearing and filtering by ID", () => {
+  state.length = 0;
+  press("Manage Alpha in /lab/project");
+  const search = () => render().find((n) => n.props.accessibilityLabel === "Search MCPs")!;
+  const visible = () =>
+    render()
+      .filter((n) => n.type === "Text")
+      .map((n) => n.props.children);
+  expect(search().props.value).toBe("Alpha");
+  expect(visible()).toContain("Alpha");
+  expect(visible()).not.toContain("demo");
+  press("Compact view");
+  search().props.onChangeText!(" Z ");
+  expect(visible()).toContain("Alpha");
+  expect(visible()).not.toContain("demo");
+  search().props.onChangeText!("missing");
+  expect(visible()).toContain("No matching MCPs.");
+  press("Clear search");
+  expect(visible()).toEqual(expect.arrayContaining(["Alpha", "demo"]));
+  press("Overview");
+  press("Manage demo in Global");
+  expect(search().props.value).toBe("demo");
+});
 it("sorts normal and compact MCP cards by the displayed fields", () => {
   state.length = 0;
   press("MCPs");
@@ -212,4 +235,60 @@ it("opens the chosen browser without sending the preference to the daemon", asyn
   await run({ action: "login", browser: "default" });
   expect(external).toHaveBeenCalledWith(url);
   expect(update).toHaveBeenCalledWith({ action: "login" });
+});
+
+it("keeps the OAuth secret out of the server definition", () => {
+  state.length = 0;
+  press("MCPs");
+  press("Add MCP");
+  press("Browser OAuth");
+  press("Manual client");
+  const input = (label: string, value: string) =>
+    render().find((n) => n.type === "TextInput" && n.props.accessibilityLabel?.startsWith(label))!.props.onChangeText!(
+      value,
+    );
+  input("Display name", "Example");
+  input("MCP URL", "https://example.org/mcp");
+  input("Client ID", "test-id");
+  input("Client secret", "test-secret");
+  press("Save");
+  const payload = mutate.mock.lastCall![0];
+  expect(payload.clientSecret).toBe("test-secret");
+  expect(payload.server.oauthClient).toEqual({ id: "test-id", port: 43127 });
+  expect(JSON.stringify(payload.server)).not.toContain("test-secret");
+});
+it("saves variable references instead of typed credentials", () => {
+  state.length = 0;
+  press("MCPs");
+  press("Add MCP");
+  const input = (name: string, value: string) =>
+    render().find((n) => n.type === "TextInput" && n.props.accessibilityLabel?.startsWith(name))!.props.onChangeText!(
+      value,
+    );
+  input("Display name", "Service");
+  input("MCP URL", "${SERVICE_URL}");
+  press("API key");
+  input("API key", "discard-me");
+  press("Environment variable");
+  input("API key variable name", "SERVICE_KEY");
+  press("Save");
+  expect(mutate.mock.lastCall![0].server.keyEnv).toBe("SERVICE_KEY");
+  expect(mutate.mock.lastCall![0].key).toBeUndefined();
+  press("Browser OAuth");
+  press("Manual client");
+  input("Client ID", "${CLIENT_ID}");
+  press("Environment variable");
+  input("Client secret variable name", "SERVICE_SECRET");
+  press("Save");
+  const payload = mutate.mock.lastCall![0];
+  expect(payload.server.oauthClient).toEqual({ id: "${CLIENT_ID}", port: 43127, secretEnv: "SERVICE_SECRET" });
+  expect(payload.clientSecret).toBeUndefined();
+  expect(payload.server.keyEnv).toBeUndefined();
+});
+
+it("disconnects a connected MCP from its card", () => {
+  state.length = 0;
+  press("MCPs");
+  press("Disconnect");
+  expect(mutate).toHaveBeenLastCalledWith({ scope: "", name: "demo", action: "disconnect", id: "demo" });
 });

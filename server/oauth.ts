@@ -2,6 +2,7 @@ import { setTimeout, clearTimeout } from "node:timers";
 import { randomUUID } from "node:crypto";
 import { createServer } from "node:http";
 import { auth, type OAuthClientProvider } from "@modelcontextprotocol/sdk/client/auth.js";
+import { callbackUrl, type Definition } from "../shared/contracts";
 import type { Secret } from "./store";
 
 export class SignInRequired extends Error {}
@@ -15,8 +16,11 @@ export class Login implements OAuthClientProvider {
   constructor(
     private secret: Secret,
     private persist: () => void,
+    private manual?: Definition["oauthClient"],
+    private environmentSecret?: string,
   ) {}
   get redirectUrl() {
+    if (this.manual) return callbackUrl(this.manual.port);
     return this.secret.redirect ?? "http://127.0.0.1/callback";
   }
   get clientMetadata() {
@@ -32,6 +36,8 @@ export class Login implements OAuthClientProvider {
     return this.nonce;
   }
   clientInformation() {
+    if (this.manual)
+      return { client_id: this.manual.id, client_secret: this.environmentSecret ?? this.secret.clientSecret };
     return this.secret.client;
   }
   saveClientInformation(client: NonNullable<Secret["client"]>) {
@@ -112,7 +118,7 @@ export class Login implements OAuthClientProvider {
     try {
       await new Promise<void>((resolve, reject) => {
         listener.once("error", reject);
-        listener.listen(0, "127.0.0.1", resolve);
+        listener.listen(this.manual?.port ?? 0, "127.0.0.1", resolve);
       });
       const address = listener.address();
       if (!address || typeof address === "string") throw Error();
@@ -125,8 +131,12 @@ export class Login implements OAuthClientProvider {
       await auth(this, { serverUrl });
       if (!this.url) throw Error();
       return this.url;
-    } catch {
+    } catch (error) {
       this.close();
+      if ((error as NodeJS.ErrnoException)?.code === "EADDRINUSE")
+        throw Error("OAuth callback port in use. Finish the other sign-in or choose another registered port.");
+      if (error instanceof Error && error.message.includes("does not support dynamic client registration"))
+        throw Error("This provider requires a registered app. Edit this MCP and select Browser OAuth → Manual client.");
       throw Error("OAuth discovery or client registration failed");
     }
   }
