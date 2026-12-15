@@ -179,10 +179,8 @@ export function McpProxyScreen({ theme, layout, host, navigation }: PluginScreen
     },
   });
   const rows = data?.rows ?? [];
-  const hidden = (r: Row) =>
-    !r.scope &&
-    !!scope &&
-    (data?.disabled.includes(r.server.name) || rows.some((p) => p.scope && p.server.name === r.server.name));
+  const overridden = (r: Row) => rows.some((p) => p.scope && p.server.name === r.server.name);
+  const hidden = (r: Row) => !r.scope && !!scope && (data?.disabled.includes(r.server.name) || overridden(r));
   const c = theme.colors;
   const pad = layout.compact ? 16 : 28;
   const card = { borderWidth: 1, borderColor: c.border, borderRadius: 12, padding: 16, gap: 12 };
@@ -198,6 +196,31 @@ export function McpProxyScreen({ theme, layout, host, navigation }: PluginScreen
     aliases.data?.[value] ||
     data?.projectNames?.[value] ||
     (value ? value.split(/[\\/]/).filter(Boolean).slice(-2).join("/") : "Global");
+  const sortControls = columns.map((column) => {
+    const title = !overview && column === "MCP" ? "Name" : column;
+    const active = sort.column === column;
+    return (
+      <Pressable
+        key={title}
+        accessibilityRole="button"
+        accessibilityLabel={"Sort by " + title}
+        accessibilityState={{ selected: active }}
+        accessibilityValue={active ? { text: sort.descending ? "Descending" : "Ascending" } : undefined}
+        hitSlop={5}
+        style={overview ? { flex: column === "Tools" ? 1 : 3 } : { paddingHorizontal: 6, paddingVertical: 9 }}
+        onPress={() => setSort({ column, descending: active ? !sort.descending : column === "Tools" })}
+      >
+        <Text style={{ color: active ? c.accent : c.foregroundMuted, fontWeight: "600", fontSize: 13 }}>
+          {title}
+          {active ? (sort.descending ? " ↓" : " ↑") : " ↕"}
+        </Text>
+      </Pressable>
+    );
+  });
+  const cardScope = (r: Row) => (r.scope !== scope ? "Inherited" : scope ? "Project" : "Global");
+  const cardStatus = (r: Row) => (hidden(r) ? (overridden(r) ? "Overridden" : "Hidden") : r.status);
+  const sortScope = (r: Row) => (overview ? scopeLabel(r.scope) : cardScope(r));
+  const sortStatus = (r: Row) => (overview ? r.status : cardStatus(r));
   function compareRows(a: Row, b: Row) {
     const byName = (a.server.displayName ?? a.server.name).localeCompare(
       b.server.displayName ?? b.server.name,
@@ -207,10 +230,10 @@ export function McpProxyScreen({ theme, layout, host, navigation }: PluginScreen
     let order = byName;
     switch (sort.column) {
       case "Scope":
-        order = scopeLabel(a.scope).localeCompare(scopeLabel(b.scope));
+        order = sortScope(a).localeCompare(sortScope(b));
         break;
       case "Status":
-        order = a.status.localeCompare(b.status);
+        order = sortStatus(a).localeCompare(sortStatus(b));
         break;
       case "Tools":
         order = a.tools.length - b.tools.length;
@@ -321,7 +344,7 @@ export function McpProxyScreen({ theme, layout, host, navigation }: PluginScreen
     };
 
     const dense = compact && r.trusted && r.status !== "Signing in";
-    const override = rows.some((p) => p.scope && p.server.name === s.name);
+
     return (
       <View
         style={[
@@ -346,11 +369,7 @@ export function McpProxyScreen({ theme, layout, host, navigation }: PluginScreen
             {s.displayName ?? s.name}
           </Text>
           {!dense && s.displayName && s.displayName !== s.name && label(s.name)}
-          {label(
-            (dense ? r.tools.length + " tools" : s.transport.toUpperCase()) +
-              " · " +
-              (local ? (scope ? "Project" : "Global") : "Inherited"),
-          )}
+          {label((dense ? r.tools.length + " tools" : s.transport.toUpperCase()) + " · " + cardScope(r))}
           <Text
             style={{
               color:
@@ -361,7 +380,7 @@ export function McpProxyScreen({ theme, layout, host, navigation }: PluginScreen
                     : c.statusWarning,
             }}
           >
-            {hidden(r) ? (override ? "Overridden" : "Hidden") : r.status}
+            {cardStatus(r)}
           </Text>
         </View>
         {!dense && label(s.target + " · " + s.auth + " · " + r.tools.length + " tools")}
@@ -506,7 +525,7 @@ export function McpProxyScreen({ theme, layout, host, navigation }: PluginScreen
             )}
           </>
         )}
-        {tab === "servers" && !local && !override && (
+        {tab === "servers" && !local && !overridden(r) && (
           <View style={line}>
             {button(hidden(r) ? "Restore" : "Hide for project", () => action(hidden(r) ? "restore" : "hide"))}
             {button("Override", () => editor({ ...r, id: "", scope }))}
@@ -628,54 +647,57 @@ export function McpProxyScreen({ theme, layout, host, navigation }: PluginScreen
       >
         <View style={{ gap: compact && tab === "servers" && !edit ? 8 : 16 }}>
           {tab === "servers" && !edit && (
-            <View
-              style={{
-                alignSelf: "flex-end",
-                flexDirection: "row",
-                padding: 3,
-                borderWidth: 1,
-                borderColor: c.border,
-                borderRadius: 20,
-                backgroundColor: c.surface0,
-              }}
-            >
+            <View style={{ ...line, justifyContent: "space-between" }}>
+              <View style={line}>{sortControls}</View>
               <View
-                pointerEvents="none"
                 style={{
-                  position: "absolute",
-                  top: 3,
-                  left: 3,
-                  width: 40,
-                  height: 30,
-                  borderRadius: 15,
-                  backgroundColor: c.accent,
-                  transform: [{ translateX: compact ? 40 : 0 }],
-                  ...(Platform.OS === "web" && {
-                    transitionProperty: "transform",
-                    transitionDuration: "160ms",
-                  }),
+                  marginLeft: "auto",
+                  flexDirection: "row",
+                  padding: 3,
+                  borderWidth: 1,
+                  borderColor: c.border,
+                  borderRadius: 20,
+                  backgroundColor: c.surface0,
                 }}
-              />
-              {(["Normal", "Compact"] as const).map((mode) => {
-                const dense = mode === "Compact";
-                const selected = compact === dense;
-                return (
-                  <Pressable
-                    key={mode}
-                    accessibilityRole="button"
-                    accessibilityLabel={mode + " view"}
-                    accessibilityState={{ selected }}
-                    onPress={() => setCompact(dense)}
-                    style={{ width: 40, height: 30, alignItems: "center", justifyContent: "center" }}
-                  >
-                    <Icon
-                      icon={{ svg: dense ? compactViewIcon : normalViewIcon }}
-                      size={17}
-                      color={selected ? c.accentForeground : c.foregroundMuted}
-                    />
-                  </Pressable>
-                );
-              })}
+              >
+                <View
+                  pointerEvents="none"
+                  style={{
+                    position: "absolute",
+                    top: 3,
+                    left: 3,
+                    width: 40,
+                    height: 30,
+                    borderRadius: 15,
+                    backgroundColor: c.accent,
+                    transform: [{ translateX: compact ? 40 : 0 }],
+                    ...(Platform.OS === "web" && {
+                      transitionProperty: "transform",
+                      transitionDuration: "160ms",
+                    }),
+                  }}
+                />
+                {(["Normal", "Compact"] as const).map((mode) => {
+                  const dense = mode === "Compact";
+                  const selected = compact === dense;
+                  return (
+                    <Pressable
+                      key={mode}
+                      accessibilityRole="button"
+                      accessibilityLabel={mode + " view"}
+                      accessibilityState={{ selected }}
+                      onPress={() => setCompact(dense)}
+                      style={{ width: 40, height: 30, alignItems: "center", justifyContent: "center" }}
+                    >
+                      <Icon
+                        icon={{ svg: dense ? compactViewIcon : normalViewIcon }}
+                        size={17}
+                        color={selected ? c.accentForeground : c.foregroundMuted}
+                      />
+                    </Pressable>
+                  );
+                })}
+              </View>
             </View>
           )}
           {[error, query.error?.message, ...(data?.errors ?? [])].map((e, i) =>
@@ -701,34 +723,7 @@ export function McpProxyScreen({ theme, layout, host, navigation }: PluginScreen
               <View style={{ ...card, padding: 0, gap: 0, overflow: "hidden" }}>
                 <ScrollView horizontal contentContainerStyle={{ flexGrow: 1 }}>
                   <View style={{ minWidth: 570, flex: 1 }}>
-                    <View style={tableRow}>
-                      {columns.map((column) => {
-                        const active = sort.column === column;
-                        return (
-                          <Pressable
-                            key={column}
-                            accessibilityRole="button"
-                            accessibilityLabel={"Sort by " + column}
-                            accessibilityState={{ selected: active }}
-                            accessibilityValue={
-                              active ? { text: sort.descending ? "Descending" : "Ascending" } : undefined
-                            }
-                            hitSlop={5}
-                            style={{ flex: column === "Tools" ? 1 : 3 }}
-                            onPress={() =>
-                              setSort({ column, descending: active ? !sort.descending : column === "Tools" })
-                            }
-                          >
-                            <Text
-                              style={{ color: active ? c.accent : c.foregroundMuted, fontWeight: "600", fontSize: 13 }}
-                            >
-                              {column}
-                              {active ? (sort.descending ? " ↓" : " ↑") : " ↕"}
-                            </Text>
-                          </Pressable>
-                        );
-                      })}
-                    </View>
+                    <View style={tableRow}>{sortControls}</View>
                     {[...rows].sort(compareRows).map((r) => (
                       <Pressable
                         key={r.id}
@@ -912,7 +907,7 @@ export function McpProxyScreen({ theme, layout, host, navigation }: PluginScreen
               </View>
             </View>
           )}
-          {!edit && tab === "servers" && rows.map(serverCard)}
+          {!edit && tab === "servers" && [...rows].sort(compareRows).map(serverCard)}
           {!edit && tab === "servers" && (
             <View style={{ marginTop: rows.length ? 16 : 0 }}>{button("Add MCP", () => editor(), true)}</View>
           )}

@@ -121,6 +121,24 @@ it("sorts Overview by display name, scope, status and numeric tool count", () =>
   press("Sort by Status");
   expect(first()).toContain("demo");
 });
+it("sorts normal and compact MCP cards by the displayed fields", () => {
+  state.length = 0;
+  press("MCPs");
+  const first = () =>
+    render().find((n) => n.type === "Text" && ["demo", "Alpha"].includes(String(n.props.children)))?.props.children;
+  expect(first()).toBe("Alpha");
+  press("Sort by Name");
+  expect(first()).toBe("demo");
+  press("Compact view");
+  expect(first()).toBe("demo");
+  press("Sort by Tools");
+  expect(first()).toBe("Alpha");
+  press("Sort by Scope");
+  expect(first()).toBe("demo");
+  press("Sort by Status");
+  press("Sort by Status");
+  expect(first()).toBe("Alpha");
+});
 it("opens an empty Add MCP form and validates only when saving", () => {
   state.length = 0;
   press("MCPs");
