@@ -1,17 +1,15 @@
-import { lstatSync, readFileSync } from "node:fs";
 import { parseEnv } from "node:util";
 import { reference, validUrl, type Definition } from "../shared/contracts";
+import { PrivateFileError, readPrivate } from "./private";
 
 export class EnvironmentError extends Error {}
 
 function dotenv(path: string) {
   try {
-    const stat = lstatSync(path, { throwIfNoEntry: false });
-    if (!stat) return Object.create(null);
-    if (!stat.isFile() || stat.size > 1024 * 1024) throw Error();
-    return Object.assign(Object.create(null), parseEnv(readFileSync(path, "utf8")));
-  } catch {
-    throw new EnvironmentError("Cannot read MCP Proxy .env");
+    const text = readPrivate(path);
+    return Object.assign(Object.create(null), text === undefined ? {} : parseEnv(text));
+  } catch (e) {
+    throw new EnvironmentError(e instanceof PrivateFileError ? e.message : "Cannot read MCP Proxy .env");
   }
 }
 

@@ -211,7 +211,9 @@ it.each(["browser", "manual", "registered", "public", "environment"])(
       if (mode === "environment") {
         d.oauthClient = { id: "${MCP_FIXTURE_ID}", port, secretEnv: "MCP_FIXTURE_SECRET" };
         store.write("", { servers: [d], disabled: [] });
-        writeFileSync(join(store.path(""), "..", ".env"), "MCP_FIXTURE_ID=fixed\nMCP_FIXTURE_SECRET=example-secret");
+        writeFileSync(join(store.path(""), "..", ".env"), "MCP_FIXTURE_ID=fixed\nMCP_FIXTURE_SECRET=example-secret", {
+          mode: 0o600,
+        });
       } else if (supplied) store.setClientSecret("", d, supplied);
     }
     const resolved = store.environment("").resolve(d);
@@ -469,8 +471,8 @@ it("isolates dotenv sources, rotates keys and never exposes resolved credentials
   store.write("", { servers: [], disabled: [] });
   store.write(scope, { servers: [d], disabled: [] });
   const file = (root: string) => join(store.path(root), "..", ".env");
-  writeFileSync(file(""), "TEST_NODE=" + process.execPath + "\nEXTRA_ARG=abc\nTEST_EXTRA=xyz");
-  writeFileSync(file(scope), "TEST_EXTRA=abc");
+  writeFileSync(file(""), "TEST_NODE=" + process.execPath + "\nEXTRA_ARG=abc\nTEST_EXTRA=xyz", { mode: 0o600 });
+  writeFileSync(file(scope), "TEST_EXTRA=abc", { mode: 0o600 });
   expect(rt.reconcile(scope).rows[0].status).toBe("Trust required");
   store.trust(store.approval(scope, d), scope);
   expect(rt.reconcile(scope).rows[0].status).toContain("TEST_CREDENTIAL");
@@ -489,7 +491,7 @@ it("isolates dotenv sources, rotates keys and never exposes resolved credentials
   expect(rt.connections.size).toBe(0);
   rmSync(file(scope));
   symlinkSync(file(""), file(scope));
-  expect(rt.reconcile(scope).rows[0].status).toContain("Cannot read");
+  expect(rt.reconcile(scope).rows[0].status).toContain("is a symlink");
 });
 
 it("prefers daemon variables and rejects invalid expanded URLs without showing values", () => {
@@ -500,6 +502,7 @@ it("prefers daemon variables and rejects invalid expanded URLs without showing v
     writeFileSync(
       join(store.path(root), "..", ".env"),
       "PROXY_TEST_URL=https://" + (root ? "project" : "global") + ".example.org",
+      { mode: 0o600 },
     );
   }
   expect(store.environment(scope).resolve(d).server.target).toContain("project.");

@@ -55,7 +55,7 @@ Review each discovered project definition in **MCPs** before trusting it. Approv
 
 For a pre-registered app, choose **Browser OAuth → Manual client**. Register the displayed callback (default `http://localhost:43127/callback`) and enable PKCE with S256. Enter the client ID and, only for confidential clients, the client secret. Save and sign in. Use a different registered port for simultaneous sign-ins. The definition contains `oauthClient` with `id` and `port`. The secret stays in private daemon storage. Enter it separately on each daemon and after changing the endpoint, ID or port. Leaving it blank preserves an existing secret for the same configuration. Clearing or replacing it requires a new sign-in.
 
-Keys, OAuth data and approvals are stored in `$PASEO_HOME/plugin-data/lerenn/paseo-mcp-proxy/private.json` with mode 0600. This file is unencrypted. Keep secrets out of configuration URLs and arguments. Use HTTPS for remote servers.
+Keys, OAuth data and approvals are stored in `$PASEO_HOME/plugin-data/lerenn/paseo-mcp-proxy/private.json` with mode 0600. This file is unencrypted. The proxy refuses to read it, or a .env file, through a symlink, when it belongs to another user, or when other users can read or change it. Keep secrets out of configuration URLs and arguments. Use HTTPS for remote servers.
 
 ## Lifecycle
 
@@ -77,7 +77,7 @@ Each daemon looks up variables in this order, stopping at the first definition.
 2. For a project MCP, `<project root>/.paseo/plugins/mcp-proxy/.env`.
 3. `$PASEO_HOME/plugins/lerenn/mcp-proxy/.env`, normally `~/.paseo/plugins/lerenn/mcp-proxy/.env`.
 
-Use plain `NAME=value` lines. Keep files private (mode 0600) and exclude them from Git before adding credentials. These are regular files beside the plugin configs. The workspace root .env is not read. No shell evaluation or recursive substitution occurs. Empty or missing variables stop that connection. Daemon environment changes require a process restart. File changes are picked up during reconciliation. Review and trust changes to project file values used in commands, destinations, arguments, child environments or OAuth IDs.
+Use plain `NAME=value` lines. Keep files private (mode 0600, or the proxy refuses them) and exclude them from Git before adding credentials. These are regular files beside the plugin configs. The workspace root .env is not read. No shell evaluation or recursive substitution occurs. Empty or missing variables stop that connection. Daemon environment changes require a process restart. File changes are picked up during reconciliation. Review and trust changes to project file values used in commands, destinations, arguments, child environments or OAuth IDs.
 
 Example config.json with three independent servers
 
