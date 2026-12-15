@@ -55,6 +55,14 @@ Review each discovered project definition in **MCPs** before trusting it. Approv
 
 For a pre-registered app, choose **Browser OAuth → Manual client**. Register the displayed callback (default `http://localhost:43127/callback`) and enable PKCE with S256. Enter the client ID and, only for confidential clients, the client secret. Save and sign in. Use a different registered port for simultaneous sign-ins. The definition contains `oauthClient` with `id` and `port`. The secret stays in private daemon storage. Enter it separately on each daemon and after changing the endpoint, ID or port. Leaving it blank preserves an existing secret for the same configuration. Clearing or replacing it requires a new sign-in.
 
+On a headless daemon, the browser usually cannot reach its loopback callback. To let the consent page redirect straight back, put a reverse proxy or tailnet name in front of a fixed port and add `oauthCallback` to the global config.json:
+
+```json
+{ "oauthCallback": { "url": "https://dev-box.example.ts.net/mcp-callback", "port": 43128 } }
+```
+
+Every sign-in then registers `url` as its redirect URI, and a listener on `host:port` (default host `127.0.0.1`) opens only while a sign-in is pending. Sign-ins share it, so they can run at the same time. The proxy may rewrite the path; the `state` check still applies. Set `host` only to bind another interface, such as a tailnet address. Manual clients use this URL instead of their port, so register it with the provider. Project files accept but ignore the field. The paste fallback keeps working.
+
 Keys, OAuth data and approvals are stored in `$PASEO_HOME/plugin-data/lerenn/paseo-mcp-proxy/private.json` with mode 0600. This file is unencrypted. Keep secrets out of configuration URLs and arguments. Use HTTPS for remote servers.
 
 ## Lifecycle

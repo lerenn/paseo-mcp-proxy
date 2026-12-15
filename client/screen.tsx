@@ -1039,9 +1039,9 @@ export function McpProxyScreen({ theme, layout, host, navigation }: PluginScreen
                             )}
                           </View>
                         )}
-                      {field("Callback port", port, setPort)}
+                      {!data?.callback && field("Callback port", port, setPort)}
                       {label("Register this redirect URL with your provider")}
-                      {label(callbackUrl(Number(port)), true)}
+                      {label(data?.callback ?? callbackUrl(Number(port)), true)}
                     </>
                   )}
                   {label("Save, then choose a browser from Sign in.")}
