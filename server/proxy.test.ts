@@ -519,3 +519,42 @@ it("never reuses saved tokens across resolved endpoints", () => {
   expect(store.secret("", d, first).clientSecret).toBe("private");
   expect(store.secret("", d, second).clientSecret).toBeUndefined();
 });
+
+it("searches and calls tools in search mode, including servers connected after the session opened", async () => {
+  const { rt, store, scope } = setup();
+  const mcp = new McpServer({ name: "fixture", version: "1" });
+  mcp.registerTool("echo", { description: "Repeat a word", inputSchema: { word: z.string() } }, ({ word }) => ({
+    content: [{ type: "text", text: word }],
+  }));
+  mcp.registerTool("reverse", { description: "Reverse a word", inputSchema: { word: z.string() } }, ({ word }) => ({
+    content: [{ type: "text", text: [...word].reverse().join("") }],
+  }));
+  const http = new StreamableHTTPServerTransport({ sessionIdGenerator: () => "session" });
+  await mcp.connect(http);
+  cleanup.push(() => mcp.close());
+  const target = await listen(createServer((req, res) => http.handleRequest(req, res)));
+  store.write("", { servers: [], disabled: [], toolMode: "search" });
+  const opened = await rt.session(scope, new Set());
+  expect(opened.tools.map((t) => t.name)).toEqual(["mcp_search", "mcp_call"]);
+  const [search, call] = opened.tools;
+  expect((await search.execute({ query: "echo" }, context)).text).toBe("No matching MCP tools.");
+  const d = definition.parse({ name: "acme", transport: "http", target, instructions: "Use for words." });
+  store.write("", { servers: [d], disabled: [], toolMode: "search" });
+  const found = JSON.parse((await search.execute({ query: "repeat word" }, context)).text!);
+  expect(found.map((t: { name: string }) => t.name)).toEqual(["acme_echo", "acme_reverse"]);
+  expect(found[0]).toMatchObject({ mcp: "acme", description: "Repeat a word" });
+  expect(found[0].inputSchema.properties.word).toBeDefined();
+  expect((await call.execute({ name: "acme_reverse", arguments: { word: "abc" } }, context)).text).toContain("cba");
+  expect((await call.execute({ name: "acme_missing", arguments: {} }, context)).isError).toBe(true);
+  store.write("", { servers: [d], disabled: [] });
+  expect((await rt.session("", new Set())).tools.map((t) => t.name)).toEqual(["acme_echo", "acme_reverse"]);
+  store.write("", { servers: [d], disabled: [], toolMode: "search" });
+  const reopened = await rt.session(scope, new Set(["mcp_call"]));
+  expect(reopened.instructions).toEqual([]);
+  expect(reopened.tools.map((t) => t.name)).toEqual(["mcp_search"]);
+  expect(reopened.tools[0].description).toContain("MCP acme: Use for words.");
+  store.write("", { servers: [{ ...d, disabledTools: ["reverse"] }], disabled: [], toolMode: "search" });
+  expect((await call.execute({ name: "acme_reverse", arguments: { word: "abc" } }, context)).isError).toBe(true);
+  store.write(scope, { servers: [], disabled: ["acme"] });
+  expect((await call.execute({ name: "acme_echo", arguments: { word: "hi" } }, context)).isError).toBe(true);
+});
