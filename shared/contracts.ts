@@ -65,7 +65,12 @@ export function validUrl(s: string) {
 }
 export type Definition = z.infer<typeof definition>;
 export const config = z
-  .strictObject({ servers: z.array(definition).default([]), disabled: z.array(name).default([]) })
+  .strictObject({
+    servers: z.array(definition).default([]),
+    disabled: z.array(name).default([]),
+    // Global config only: gives agents tools to manage MCPs.
+    agentTools: z.boolean().optional(),
+  })
   .refine((v) => new Set(v.servers.map((s) => s.name)).size === v.servers.length);
 const row = z.object({
   server: definition,
@@ -121,6 +126,12 @@ export const change = defineRpc({
   }),
   output: z.object({ url: z.string().optional() }),
 });
+
+export const signInCard = {
+  kind: "sign-in",
+  version: 1,
+  schema: z.object({ scope: z.string(), name, title: z.string(), url: z.string() }),
+};
 
 export function toolPrefix(server: string) {
   return (
