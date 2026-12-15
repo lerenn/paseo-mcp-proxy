@@ -1,6 +1,5 @@
 import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
 import { randomBytes, timingSafeEqual } from "node:crypto";
-import { readFileSync, writeFileSync, mkdirSync } from "node:fs";
 import { dirname, resolve } from "node:path";
 import { Server } from "@modelcontextprotocol/sdk/server/index.js";
 import { StreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/streamableHttp.js";
@@ -8,17 +7,24 @@ import { CallToolRequestSchema, ListToolsRequestSchema } from "@modelcontextprot
 import { z } from "zod";
 import type { AgentToolContext } from "@getpaseo/plugin/server";
 import type { ProxyRuntime } from "./proxy";
+import { createPrivate, readPrivate } from "./private";
 
 // Reads the bearer key, creating a random one readable only by the daemon user on first use.
 export function endpointKey(file: string) {
-  try {
-    return readFileSync(file, "utf8").trim();
-  } catch (e) {
-    if ((e as NodeJS.ErrnoException).code !== "ENOENT") throw e;
+  let text = readPrivate(file, 4096);
+  if (text === undefined) {
+    try {
+      createPrivate(file, randomBytes(32).toString("base64url") + "\n");
+    } catch (e) {
+      // Another start created it first.
+      if ((e as NodeJS.ErrnoException).code !== "EEXIST") throw e;
+    }
+    text = readPrivate(file, 4096) ?? "";
   }
-  mkdirSync(dirname(file), { recursive: true, mode: 0o700 });
-  writeFileSync(file, randomBytes(32).toString("base64url") + "\n", { flag: "wx", mode: 0o600 });
-  return readFileSync(file, "utf8").trim();
+  const key = text.trim();
+  // An empty key would match a request without a bearer.
+  if (key.length < 16) throw Error(file + " holds a key that is too short. Use at least 16 characters.");
+  return key;
 }
 
 // Serves the global scope's effective MCPs to local clients, through the same call path as agent tools.
@@ -51,8 +57,12 @@ export class Endpoint {
     let key: Buffer;
     try {
       key = Buffer.from(endpointKey(keyFile));
-    } catch {
-      this.rt.log("", "endpoint", "Cannot read or create the key file");
+    } catch (error) {
+      this.rt.log(
+        "",
+        "endpoint",
+        "Cannot use the key file: " + (error instanceof Error ? error.message : String(error)),
+      );
       return;
     }
     const listener = (this.listener = createServer((req, res) => {

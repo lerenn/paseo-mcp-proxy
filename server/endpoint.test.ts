@@ -1,5 +1,5 @@
 import { afterEach, expect, it } from "vitest";
-import { mkdtempSync, rmSync, readFileSync, statSync } from "node:fs";
+import { chmodSync, mkdtempSync, rmSync, readFileSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createServer, request } from "node:http";
@@ -11,7 +11,7 @@ import { z } from "zod";
 import type { AgentToolContext } from "@getpaseo/plugin/server";
 import { Store } from "./store";
 import { ProxyRuntime } from "./proxy";
-import { Endpoint, url } from "./endpoint";
+import { Endpoint, endpointKey, url } from "./endpoint";
 import { definition } from "../shared/contracts";
 
 const cleanup: Array<() => unknown> = [];
@@ -298,4 +298,45 @@ it("retries a busy port on every sync, logs the streak once and comes up when it
   expect(rt.activity[0]).toContain("endpoint · Listening again on " + url(port));
   expect(rt.activity.filter((a) => a.includes("Listening"))).toHaveLength(1);
   expect(statSync(join(dir, "plugins/lerenn/mcp-proxy/client.key")).isFile()).toBe(true);
+});
+
+it("reads the key only from a private regular file and never serves with an empty key", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "endpoint-"));
+  cleanup.push(() => rmSync(dir, { recursive: true, force: true }));
+  const created = join(dir, "new/endpoint.key");
+  const key = endpointKey(created);
+  expect(key).toHaveLength(43);
+  expect(statSync(created).mode & 0o777).toBe(0o600);
+  expect(statSync(join(dir, "new")).mode & 0o777).toBe(0o700);
+  expect(endpointKey(created)).toBe(key);
+
+  const file = join(dir, "client.key");
+  const target = join(dir, "elsewhere.key");
+  writeFileSync(target, "example-key-from-another-file\n", { mode: 0o600 });
+  symlinkSync(target, file);
+  expect(() => endpointKey(file)).toThrow(/symlink/);
+  rmSync(file);
+  writeFileSync(file, "example-key-readable-by-others\n");
+  chmodSync(file, 0o644);
+  expect(() => endpointKey(file)).toThrow(/chmod 600/);
+  chmodSync(file, 0o600);
+  expect(endpointKey(file)).toBe("example-key-readable-by-others");
+
+  // An empty key would match a request without a bearer.
+  writeFileSync(file, "\n");
+  expect(() => endpointKey(file)).toThrow(/too short/);
+  const store = new Store(dir);
+  const rt = new ProxyRuntime(store);
+  const endpoint = new Endpoint(rt, file);
+  cleanup.push(
+    () => rt.close(),
+    () => endpoint.close(),
+  );
+  const port = await freePort();
+  store.write("", { servers: [], disabled: [], endpoint: { port } });
+  endpoint.sync();
+  await new Promise((r) => setTimeout(r, 100));
+  expect(await up(port)).toBe(false);
+  expect(rt.activity[0]).toContain("endpoint · ");
+  expect(rt.activity[0]).toContain("too short");
 });
