@@ -61,7 +61,20 @@ On a headless daemon, the browser usually cannot reach its loopback callback. To
 { "oauthCallback": { "url": "https://dev-box.example.ts.net/mcp-callback", "port": 43128 } }
 ```
 
-Every sign-in then registers `url` as its redirect URI, and a listener on `host:port` (default host `127.0.0.1`) opens only while a sign-in is pending. Sign-ins share it, so they can run at the same time. The proxy may rewrite the path; the `state` check still applies. Set `host` only to bind another interface, such as a tailnet address. Manual clients use this URL instead of their port, so register it with the provider. Project files accept but ignore the field. The paste fallback keeps working.
+Every sign-in then registers `url` as its redirect URI, and a listener on `host:port` (default host `127.0.0.1`) opens only while a sign-in is pending. Sign-ins share it, so they can run at the same time. The proxy may rewrite the path; the `state` check still applies. Set `host` only to bind another interface, such as a tailnet address. Manual clients use this URL instead of their port, so register it with the provider, unless they set their own `redirectUri`. Project files accept but ignore the field. The paste fallback keeps working.
+
+A manual client can also set, in config.json, `scopes` (sent as `scope` on the authorization request, in place of the scopes the server advertises) and `authorizeParams` (extra authorization query parameters, for providers that want a workspace hint or user scopes under their own parameter name). Sign-in sets `client_id`, `redirect_uri`, `state`, `response_type`, `scope`, `resource` and `code_challenge*` itself, so `authorizeParams` can't. Changing either requires a new sign-in. The screen keeps both when you edit the MCP.
+
+If the app registered a different redirect URI, set `redirectUri` to it instead of `port`. It is sent verbatim. A plain `http` loopback URI (`127.0.0.1`, `localhost` or `[::1]`) also sets the host, port and path the callback listener uses, for example `"redirectUri": "http://127.0.0.1:8090/oauth/callback"`. For any other URI, or when the browser can't reach the daemon, paste the complete redirect URL into **Callback URL** as usual; it must match this URI.
+
+```json
+"oauthClient": {
+  "id": "acme-client",
+  "port": 43127,
+  "scopes": ["docs:read", "docs:write"],
+  "authorizeParams": { "team": "T000EXAMPLE", "user_scope": "docs:read,search:read" }
+}
+```
 
 Keys, OAuth data and approvals are stored in `$PASEO_HOME/plugin-data/lerenn/paseo-mcp-proxy/private.json` with mode 0600. This file is unencrypted. Keep secrets out of configuration URLs and arguments. Use HTTPS for remote servers.
 

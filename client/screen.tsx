@@ -362,7 +362,8 @@ export function McpProxyScreen({ theme, layout, host, navigation }: PluginScreen
         ...d,
         keyEnv: keyRef,
         env,
-        oauthClient: manual ? { id: clientId, port: Number(port), secretEnv } : undefined,
+        // Keep fields the editor doesn't show, such as scopes.
+        oauthClient: manual ? { ...d.oauthClient, id: clientId, port: Number(port), secretEnv } : undefined,
         args: d.transport === "stdio" ? JSON.parse(args) : [],
       });
     } catch {
@@ -1041,7 +1042,7 @@ export function McpProxyScreen({ theme, layout, host, navigation }: PluginScreen
                         )}
                       {!data?.callback && field("Callback port", port, setPort)}
                       {label("Register this redirect URL with your provider")}
-                      {label(data?.callback ?? callbackUrl(Number(port)), true)}
+                      {label(d.oauthClient?.redirectUri ?? data?.callback ?? callbackUrl(Number(port)), true)}
                     </>
                   )}
                   {label("Save, then choose a browser from Sign in.")}
