@@ -6,7 +6,7 @@ import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js"
 import { ToolListChangedNotificationSchema, type Tool } from "@modelcontextprotocol/sdk/types.js";
 import type { Definition } from "../shared/contracts";
 import type { Secret } from "./store";
-import { Login } from "./oauth";
+import { Login, SignInRequired } from "./oauth";
 
 export class Connection {
   client?: Client;
@@ -61,6 +61,21 @@ export class Connection {
     return transport === "sse"
       ? new SSEClientTransport(new URL(target), options)
       : new StreamableHTTPClientTransport(new URL(target), options);
+  }
+  checkAuthentication(error: unknown) {
+    if (this.disposed || this.status === "Signing in") return false;
+    const unauthorized = error instanceof StreamableHTTPError && error.code === 401;
+    const oauth = this.d.auth === "oauth" || this.d.auth === "auto";
+    if (
+      !this.challenge &&
+      !(oauth && (unauthorized || error instanceof SignInRequired || (!this.secret.tokens && this.d.auth === "oauth")))
+    )
+      return false;
+    this.drop();
+    this.status = this.challenge ?? "Sign in required";
+    this.next = Infinity;
+    this.log(this.status);
+    return true;
   }
   private drop() {
     const old = this.client;
@@ -167,17 +182,10 @@ export class Connection {
       if (!existing) this.log(this.status);
       this.next = Date.now() + 60000;
       this.delay = 1000;
-    } catch {
-      if (client !== this.client) return;
+    } catch (error) {
+      if (client !== this.client || this.checkAuthentication(error)) return;
       this.drop();
-      if (this.challenge) {
-        this.status = this.challenge;
-        this.next = Infinity;
-        this.log(this.status);
-        return;
-      }
-      this.status =
-        this.d.auth === "oauth" && !this.secret.tokens ? "Sign in required" : "Connection failed · retrying";
+      this.status = "Connection failed · retrying";
       this.log(this.status);
       this.next = Date.now() + this.delay;
       this.delay = Math.min(this.delay * 2, 60000);

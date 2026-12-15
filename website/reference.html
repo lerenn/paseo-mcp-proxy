@@ -46,7 +46,9 @@
 <pre><code>{ "disabled": ["issues"] }</code></pre>
 <h2>Connection fields</h2>
 <table><thead><tr><th>Field</th><th>Meaning</th></tr></thead><tbody>
-<tr><td><code>name</code></td><td>Unique within the file. Use 1–32 ASCII letters, digits or hyphens.</td></tr>
+<tr><td><code>name</code></td><td>Stable ID, unique within the file. The UI generates it from the display name.</td></tr>
+<tr><td><code>displayName</code></td><td>Optional human-readable label. For example, Docs (Dev) generates the ID <code>docs-dev</code>. Editing the label preserves the saved ID.</td></tr>
+<tr><td><code>instructions</code></td><td>Optional guidance of up to 500 characters. New sessions receive it with the tool prefix when at least one tool is available.</td></tr>
 <tr><td><code>transport</code></td><td>Choose <code>auto</code>, <code>http</code>, <code>sse</code> or <code>stdio</code>.</td></tr>
 <tr><td><code>target</code></td><td>HTTP(S) URL or local executable. Prefer HTTPS and absolute executable paths.</td></tr>
 <tr><td><code>args</code></td><td>String array passed to a local command.</td></tr>

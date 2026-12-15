@@ -2,7 +2,7 @@ import { homedir } from "node:os";
 import { join, sep } from "node:path";
 import type { PluginServerContext } from "@getpaseo/plugin/server";
 import type { PaseoApi } from "@getpaseo/client";
-import { read, change } from "./shared/contracts";
+import { read, change, attention } from "./shared/contracts";
 import { Store, digest } from "./server/store";
 import { ProxyRuntime } from "./server/proxy";
 
@@ -53,8 +53,16 @@ export default function contribute(server: PluginServerContext) {
       scope = w.projectRootPath;
       rt.projects.add(scope);
     }
-    const tools = await rt.tools(scope, new Set(request.tools.map((t) => t.name)));
-    return { ...request, tools: [...request.tools, ...tools] };
+    const { tools, instructions } = await rt.session(scope, new Set(request.tools.map((t) => t.name)));
+    return {
+      ...request,
+      tools: [...request.tools, ...tools],
+      ...(instructions.length ? { appendSystemPrompt: [...(request.appendSystemPrompt ?? []), ...instructions] } : {}),
+    };
+  });
+  server.handle(attention, async (_input, { paseo }) => {
+    await discover(paseo);
+    return { count: rt.attentionCount() };
   });
   server.handle(read, async ({ scope, overview }, { paseo }) => {
     await discover(paseo);
@@ -70,6 +78,7 @@ export default function contribute(server: PluginServerContext) {
       if (action === "hide") config.disabled.push(name);
       store.write(scope, config);
     } else {
+      if (action === "save" && prev && !id) throw Error("This MCP ID is already in use.");
       if ((prev ? digest(scope, prev) : undefined) !== id) throw Error("Definition changed. Review it again.");
       if (action === "save" && d && d.name === name) {
         config.servers = config.servers.filter((s) => s.name !== name).concat(d);
@@ -81,6 +90,7 @@ export default function contribute(server: PluginServerContext) {
         if (scope) store.trust(digest(scope, d), scope);
         if (id) rt.remove(id);
       } else if (id && prev) {
+        if (action === "disable" || action === "enable") store.setDisabled(scope, prev, action === "disable");
         if (action === "trust" && scope) store.trust(id, scope);
         if (action === "remove") {
           config.servers = config.servers.filter((s) => s.name !== name);

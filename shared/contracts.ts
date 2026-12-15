@@ -1,9 +1,21 @@
 import { defineRpc } from "@getpaseo/plugin";
 import { z } from "zod";
-const name = z.string().regex(/^[a-zA-Z0-9-]{1,32}$/);
+// Keep legacy IDs valid so existing trust records and credentials remain usable.
+const name = z.string().regex(/^[a-zA-Z0-9-]+$/, "Use letters, digits or hyphens in the MCP ID.");
+export function mcpId(displayName: string) {
+  return displayName
+    .normalize("NFKD")
+    .replace(/[\u0300-\u036f]/g, "")
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, "-")
+    .replace(/^-|-$/g, "");
+}
+export const instructionLimit = 500;
 export const definition = z
   .strictObject({
     name,
+    displayName: z.string().trim().min(1, "Enter a display name.").optional(),
+    instructions: z.string().trim().max(instructionLimit).optional(),
     transport: z.enum(["auto", "http", "sse", "stdio"]),
     target: z.string().trim().min(1),
     args: z.array(z.string()).default([]),
@@ -39,10 +51,16 @@ const row = z.object({
   scope: z.string(),
   id: z.string(),
   trusted: z.boolean(),
+  disabled: z.boolean(),
   status: z.string(),
   tools: z.array(z.string()),
 });
 export type Row = z.infer<typeof row>;
+export const attention = defineRpc({
+  name: "mcp-proxy.attention",
+  input: z.object({}),
+  output: z.object({ count: z.number() }),
+});
 export const read = defineRpc({
   name: "mcp-proxy.read",
   input: z.object({ scope: z.string(), overview: z.boolean().optional() }),
@@ -59,7 +77,18 @@ export const read = defineRpc({
 export const change = defineRpc({
   name: "mcp-proxy.change",
   input: z.object({
-    action: z.enum(["save", "trust", "remove", "hide", "restore", "connect", "login", "finishLogin"]),
+    action: z.enum([
+      "save",
+      "trust",
+      "remove",
+      "hide",
+      "restore",
+      "connect",
+      "login",
+      "finishLogin",
+      "disable",
+      "enable",
+    ]),
     scope: z.string(),
     name,
     id: z.string().optional(),
@@ -69,6 +98,15 @@ export const change = defineRpc({
   }),
   output: z.object({ url: z.string().optional() }),
 });
+
+export function toolPrefix(server: string) {
+  return (
+    server
+      .toLowerCase()
+      .replace(/-/g, "_")
+      .replace(/^(?=[^a-z])/, "m_") + "_"
+  ).slice(0, 55);
+}
 
 // Preserve simple names, and distinguish names that would collide after normalization.
 export function toolName(server: string, tool: string) {
