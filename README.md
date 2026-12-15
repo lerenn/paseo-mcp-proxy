@@ -74,7 +74,7 @@ Set `"agentTools": true` in the global config.json to let agents manage MCPs fro
 - `mcp_proxy_list` lists the MCPs this workspace uses, with scope, status, tool count and definition.
 - `mcp_proxy_save` adds a global MCP or replaces the one with the same ID. It takes the same definition as config.json, plus an optional `key` or `clientSecret`.
 - `mcp_proxy_change` connects, disconnects, enables, disables or removes an MCP, or cancels a sign-in that is waiting.
-- `mcp_proxy_sign_in` starts a browser sign-in and, when the turn ends, puts a card in the agent's chat. The card has a button that opens the sign-in page, and shows **Connected** with the tool count when sign-in completes. **Cancel** stops a waiting sign-in and closes its callback listener. If the link expires or the sign-in is cancelled, **New link** starts again.
+- `mcp_proxy_sign_in` starts a browser sign-in and, when the turn ends, puts a card in the agent's chat. The card has a button that opens the sign-in page, and shows **Connected** with the tool count when sign-in completes. **Cancel** stops a waiting sign-in and closes its callback listener. If the link expires, **New link** starts again; after a cancel, **Sign in again** does.
 - `mcp_proxy_finish_sign_in` finishes a sign-in with the callback URL from the browser, when the browser cannot reach the daemon.
 
 Agents change MCPs through the same checks as the MCP Proxy screen, and each change appears in **Activity** with the agent's name. Agents can add local commands to the global config, which run with daemon privileges, so enable this only for agents you trust with the daemon. Agents cannot trust project definitions. Background agents and providers without attached tools get no agent tools.

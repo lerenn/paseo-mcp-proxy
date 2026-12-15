@@ -146,7 +146,7 @@ export function SignInCard({ host, theme, item }: PluginTimelineItemProps<Data>)
           {button("Open sign-in page", () => void openExternalUrl(url))}
         </View>
       )}
-      {retry && button("New link", () => renew.mutate())}
+      {retry && button(cancelled ? "Sign in again" : "New link", () => renew.mutate())}
     </View>
   );
 }
