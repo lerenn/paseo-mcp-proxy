@@ -78,6 +78,8 @@ export const config = z
     // Global only: "search" gives agents mcp_search and mcp_call instead of every MCP tool.
     toolMode: z.enum(["all", "search"]).optional(),
     oauthCallback: oauthCallback.optional(),
+    // Global config only: gives agents tools to manage MCPs.
+    agentTools: z.boolean().optional(),
   })
   .refine((v) => new Set(v.servers.map((s) => s.name)).size === v.servers.length);
 const row = z.object({
@@ -88,6 +90,7 @@ const row = z.object({
   disabled: z.boolean(),
   status: z.string(),
   tools: z.array(z.string()),
+  signIn: z.string().optional(),
 });
 export type Row = z.infer<typeof row>;
 export const attention = defineRpc({
@@ -135,6 +138,12 @@ export const change = defineRpc({
   }),
   output: z.object({ url: z.string().optional() }),
 });
+
+export const signInCard = {
+  kind: "sign-in",
+  version: 1,
+  schema: z.object({ scope: z.string(), name, title: z.string(), url: z.string() }),
+};
 
 export function toolPrefix(server: string) {
   return (

@@ -113,6 +113,10 @@ export class Login implements OAuthClientProvider {
     if (!this.release) throw new SignInRequired("Sign in required");
     this.url = url.href;
   }
+  // The consent page of the sign-in in progress.
+  get pending() {
+    return this.listener ? this.url : undefined;
+  }
   close() {
     clearTimeout(this.timer);
     this.release?.();
