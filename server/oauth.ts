@@ -71,6 +71,12 @@ export class Login implements OAuthClientProvider {
   get pending() {
     return this.listener ? this.url : undefined;
   }
+  // Stops the sign-in in progress without completing it. False when none is.
+  cancel() {
+    const active = !!this.listener;
+    this.close();
+    return active;
+  }
   close() {
     clearTimeout(this.timer);
     this.listener?.close();

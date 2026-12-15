@@ -61,7 +61,7 @@
 <tr><td><code>disabledTools</code></td><td>Array of upstream tool names to exclude before prefixing.</td></tr>
 </tbody></table>
 <h2>Agent tools</h2>
-<p>Add <code>"agentTools": true</code> to the global file to give interactive agents tools that list, add, change, remove and sign in to MCPs. An agent that starts a sign-in puts a card in its chat with a button that opens the sign-in page. The card shows when the MCP is connected. Every agent change appears in Activity with the agent's name. Agents can add local commands, which run with daemon privileges. Project files ignore this field.</p>
+<p>Add <code>"agentTools": true</code> to the global file to give interactive agents tools that list, add, change, remove and sign in to MCPs. An agent that starts a sign-in puts a card in its chat with a button that opens the sign-in page. The card shows when the MCP is connected, and Cancel stops a sign-in that is still waiting. Every agent change appears in Activity with the agent's name. Agents can add local commands, which run with daemon privileges. Project files ignore this field.</p>
 <p class="note">Variables resolve from the daemon environment, then the project and global MCP Proxy <code>.env</code> files beside <code>config.json</code>. Global MCPs skip project files. Keep secrets out of URLs, command arguments and version control.</p>
 <p><a href="how-it-works.html">How trust and connections work →</a></p></main>
 <footer><span>Paseo MCP Proxy</span><a href="https://paseo.sh">Paseo ↗</a><a href="https://github.com/lerenn/paseo-mcp-proxy/issues">Report an issue ↗</a></footer>

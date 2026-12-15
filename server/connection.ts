@@ -12,6 +12,8 @@ export class Connection {
   client?: Client;
   tools: Tool[] = [];
   status = "Connecting";
+  // The last sign-in was cancelled, so the sign-in card can say so.
+  signInCancelled = false;
   private login: Login;
   private pending?: Promise<void>;
   private next = 0;
@@ -97,7 +99,16 @@ export class Connection {
   async finishSignIn(value: string) {
     if (!(await this.login.finish(value))) throw Error("Sign-in failed. Please retry.");
   }
+  cancelSignIn() {
+    if (!this.login.cancel()) return false;
+    this.status = "Sign in required";
+    this.signInCancelled = true;
+    this.next = Infinity;
+    this.log("Sign-in cancelled");
+    return true;
+  }
   async signIn() {
+    this.signInCancelled = false;
     this.drop();
     this.status = "Signing in";
     this.next = Infinity;
