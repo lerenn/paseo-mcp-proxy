@@ -1,0 +1,44 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Share MCP tools across Paseo agents · Paseo MCP Proxy</title>
+<link rel="canonical" href="https://mcp-proxy.paseo.lerenn.dev/">
+<link rel="icon" href="favicon.png">
+<meta name="description" content="Connect MCPs once on your Paseo daemon. Share tools globally or choose which connections each project inherits.">
+<meta property="og:title" content="Share MCP tools across Paseo agents · Paseo MCP Proxy">
+<meta property="og:description" content="Connect MCPs once on your Paseo daemon. Share tools globally or choose which connections each project inherits.">
+<meta property="og:url" content="https://mcp-proxy.paseo.lerenn.dev/">
+<meta property="og:image" content="https://mcp-proxy.paseo.lerenn.dev/card.png">
+<meta name="twitter:card" content="summary_large_image">
+<link rel="stylesheet" href="style.css">
+</head><body><header class="site"><div class="inner">
+<a class="brand" href="index.html" aria-current="page"><img src="favicon.png" alt="">Paseo MCP Proxy</a>
+<nav><a href="index.html" aria-current="page">Home</a><a href="getting-started.html">Getting started</a><a href="reference.html">Reference</a><a href="how-it-works.html">How it works</a><a class="gh" href="https://github.com/lerenn/paseo-mcp-proxy" aria-label="GitHub" title="GitHub"><svg viewBox="0 0 16 16" width="20" height="20" aria-hidden="true" fill="currentColor"><path d="M8 0C3.58 0 0 3.58 0 8c0 3.54 2.29 6.53 5.47 7.59.4.07.55-.17.55-.38 0-.19-.01-.82-.01-1.49-2.01.37-2.53-.49-2.69-.94-.09-.23-.48-.94-.82-1.13-.28-.15-.68-.52-.01-.53.63-.01 1.08.58 1.23.82.72 1.21 1.87.87 2.33.66.07-.52.28-.87.51-1.07-1.78-.2-3.64-.89-3.64-3.95 0-.87.31-1.59.82-2.15-.08-.2-.36-1.02.08-2.12 0 0 .67-.21 2.2.82.64-.18 1.32-.27 2-.27s1.36.09 2 .27c1.53-1.04 2.2-.82 2.2-.82.44 1.1.16 1.92.08 2.12.51.56.82 1.27.82 2.15 0 3.07-1.87 3.75-3.65 3.95.29.25.54.73.54 1.48 0 1.07-.01 1.93-.01 2.2 0 .21.15.46.55.38A8.01 8.01 0 0016 8c0-4.42-3.58-8-8-8z"/></svg></a></nav>
+</div></header>
+<main>
+
+
+<section class="hero">
+<h1>Connect once. Share tools across Paseo agents.</h1>
+<p class="lead">MCP Proxy keeps your connections open on the Paseo daemon. Give every agent access to shared tools and choose what each project can use.</p>
+<div class="actions"><a class="button" href="getting-started.html">Get started →</a><a class="button secondary" href="https://github.com/lerenn/paseo-mcp-proxy">View on GitHub</a></div>
+</section>
+<section class="preview" aria-label="Interactive example of project inheritance">
+<div class="bar">Interactive example</div>
+<div class="demo">
+<div class="demo-head"><div class="demo-title"><img src="favicon.png" alt="">MCP Proxy</div>
+<div class="switch" role="group" aria-label="Example project"><button data-scope="global" aria-pressed="true">Global</button><button data-scope="atlas">Atlas</button><button data-scope="orbit">Orbit</button></div></div>
+<table aria-label="MCPs available to this example agent"><thead><tr><th>MCP</th><th>Scope</th><th>Status</th><th>Tools</th></tr></thead><tbody></tbody></table>
+<p id="note" aria-live="polite">Project agents inherit global MCPs unless a project overrides or hides them.</p>
+</div></section><script src="demo.js" defer></script>
+<h2>What happens when an agent opens?</h2>
+<p>The proxy checks the project’s configuration and gives the agent its enabled tools. A tool named <code>search</code> from the <code>docs</code> MCP appears as <code>docs_search</code>. Other agents using the same connection can call it without signing in again.</p>
+<div class="cards">
+<a class="card" href="getting-started.html"><strong>Connect your first MCP →</strong><span>Add a remote URL or launch a local command. Sign in from a desktop or headless setup.</span></a>
+<a class="card" href="reference.html"><strong>Configure a project →</strong><span>See how Atlas overrides a shared connection and how Orbit hides one.</span></a>
+<a class="card" href="how-it-works.html"><strong>Understand trust →</strong><span>Learn what runs on the daemon and when settings reach an open session.</span></a>
+</div></main>
+<footer><span>Paseo MCP Proxy</span><a href="https://paseo.sh">Paseo ↗</a><a href="https://github.com/lerenn/paseo-mcp-proxy/issues">Report an issue ↗</a></footer>
+</body></html>

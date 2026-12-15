@@ -1,0 +1,61 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Configuration reference · Paseo MCP Proxy</title>
+<link rel="canonical" href="https://mcp-proxy.paseo.lerenn.dev/reference.html">
+<link rel="icon" href="favicon.png">
+<meta name="description" content="Examples and fields for MCP Proxy global and project config.json files.">
+<meta property="og:title" content="Configuration reference · Paseo MCP Proxy">
+<meta property="og:description" content="Examples and fields for MCP Proxy global and project config.json files.">
+<meta property="og:url" content="https://mcp-proxy.paseo.lerenn.dev/reference.html">
+<meta property="og:image" content="https://mcp-proxy.paseo.lerenn.dev/card.png">
+<meta name="twitter:card" content="summary_large_image">
+<link rel="stylesheet" href="style.css">
+</head><body><header class="site"><div class="inner">
+<a class="brand" href="index.html"><img src="favicon.png" alt="">Paseo MCP Proxy</a>
+<nav><a href="index.html">Home</a><a href="getting-started.html">Getting started</a><a href="reference.html" aria-current="page">Reference</a><a href="how-it-works.html">How it works</a><a class="gh" href="https://github.com/lerenn/paseo-mcp-proxy" aria-label="GitHub" title="GitHub"><svg viewBox="0 0 16 16" width="20" height="20" aria-hidden="true" fill="currentColor"><path d="M8 0C3.58 0 0 3.58 0 8c0 3.54 2.29 6.53 5.47 7.59.4.07.55-.17.55-.38 0-.19-.01-.82-.01-1.49-2.01.37-2.53-.49-2.69-.94-.09-.23-.48-.94-.82-1.13-.28-.15-.68-.52-.01-.53.63-.01 1.08.58 1.23.82.72 1.21 1.87.87 2.33.66.07-.52.28-.87.51-1.07-1.78-.2-3.64-.89-3.64-3.95 0-.87.31-1.59.82-2.15-.08-.2-.36-1.02.08-2.12 0 0 .67-.21 2.2.82.64-.18 1.32-.27 2-.27s1.36.09 2 .27c1.53-1.04 2.2-.82 2.2-.82.44 1.1.16 1.92.08 2.12.51.56.82 1.27.82 2.15 0 3.07-1.87 3.75-3.65 3.95.29.25.54.73.54 1.48 0 1.07-.01 1.93-.01 2.2 0 .21.15.46.55.38A8.01 8.01 0 0016 8c0-4.42-3.58-8-8-8z"/></svg></a></nav>
+</div></header>
+<main>
+
+
+<h1>Configuration reference</h1>
+<p class="lead">The MCPs tab edits the same JSON files you can manage by hand. The proxy checks for changes every three seconds.</p>
+<h2>Global connections</h2>
+<p>Use <code>~/.paseo/plugins/lerenn/mcp-proxy/config.json</code>. A custom <code>PASEO_HOME</code> replaces <code>~/.paseo</code>. All URLs below are examples.</p>
+<pre><code>{
+  "servers": [
+    { "name": "docs", "transport": "auto",
+      "target": "https://docs.example.org/mcp", "auth": "auto" },
+    { "name": "issues", "transport": "http",
+      "target": "https://issues.example.org/mcp", "auth": "oauth" }
+  ]
+}</code></pre>
+<h2>Project overrides</h2>
+<p>Use <code>.paseo/plugins/mcp-proxy/config.json</code> at the project root. Atlas inherits <code>docs</code>, points <code>issues</code> at a read-only endpoint and adds a local metrics process.</p>
+<pre><code>{
+  "servers": [
+    { "name": "issues", "transport": "http",
+      "target": "https://readonly.example.org/mcp", "auth": "key" },
+    { "name": "metrics", "transport": "stdio",
+      "target": "/usr/local/bin/metrics-mcp", "args": ["--readonly"] }
+  ]
+}</code></pre>
+<p>Orbit inherits only <code>docs</code> by hiding the global issue tracker.</p>
+<pre><code>{ "disabled": ["issues"] }</code></pre>
+<h2>Connection fields</h2>
+<table><thead><tr><th>Field</th><th>Meaning</th></tr></thead><tbody>
+<tr><td><code>name</code></td><td>Unique within the file. Use 1–32 ASCII letters, digits or hyphens.</td></tr>
+<tr><td><code>transport</code></td><td>Choose <code>auto</code>, <code>http</code>, <code>sse</code> or <code>stdio</code>.</td></tr>
+<tr><td><code>target</code></td><td>HTTP(S) URL or local executable. Prefer HTTPS and absolute executable paths.</td></tr>
+<tr><td><code>args</code></td><td>String array passed to a local command.</td></tr>
+<tr><td><code>auth</code></td><td>Choose <code>none</code> or <code>key</code>. Remote MCPs also accept <code>auto</code> and <code>oauth</code>. Omitting this field means <code>none</code>.</td></tr>
+<tr><td><code>header</code></td><td>API key header or local environment variable. The default HTTP header <code>Authorization</code> adds a Bearer prefix.</td></tr>
+<tr><td><code>disabled</code></td><td>Set to <code>true</code> inside a definition to pause it. At file level, list inherited names to hide.</td></tr>
+<tr><td><code>disabledTools</code></td><td>Array of upstream tool names to exclude before prefixing.</td></tr>
+</tbody></table>
+<p class="note">Enter credentials in the UI. Keep secrets out of URLs, command arguments and version control.</p>
+<p><a href="how-it-works.html">How trust and connections work →</a></p></main>
+<footer><span>Paseo MCP Proxy</span><a href="https://paseo.sh">Paseo ↗</a><a href="https://github.com/lerenn/paseo-mcp-proxy/issues">Report an issue ↗</a></footer>
+</body></html>

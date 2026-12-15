@@ -1,0 +1,50 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Getting started · Paseo MCP Proxy</title>
+<link rel="canonical" href="https://mcp-proxy.paseo.lerenn.dev/getting-started.html">
+<link rel="icon" href="favicon.png">
+<meta name="description" content="Install MCP Proxy and connect your first remote or local MCP in Paseo.">
+<meta property="og:title" content="Getting started · Paseo MCP Proxy">
+<meta property="og:description" content="Install MCP Proxy and connect your first remote or local MCP in Paseo.">
+<meta property="og:url" content="https://mcp-proxy.paseo.lerenn.dev/getting-started.html">
+<meta property="og:image" content="https://mcp-proxy.paseo.lerenn.dev/card.png">
+<meta name="twitter:card" content="summary_large_image">
+<link rel="stylesheet" href="style.css">
+</head><body><header class="site"><div class="inner">
+<a class="brand" href="index.html"><img src="favicon.png" alt="">Paseo MCP Proxy</a>
+<nav><a href="index.html">Home</a><a href="getting-started.html" aria-current="page">Getting started</a><a href="reference.html">Reference</a><a href="how-it-works.html">How it works</a><a class="gh" href="https://github.com/lerenn/paseo-mcp-proxy" aria-label="GitHub" title="GitHub"><svg viewBox="0 0 16 16" width="20" height="20" aria-hidden="true" fill="currentColor"><path d="M8 0C3.58 0 0 3.58 0 8c0 3.54 2.29 6.53 5.47 7.59.4.07.55-.17.55-.38 0-.19-.01-.82-.01-1.49-2.01.37-2.53-.49-2.69-.94-.09-.23-.48-.94-.82-1.13-.28-.15-.68-.52-.01-.53.63-.01 1.08.58 1.23.82.72 1.21 1.87.87 2.33.66.07-.52.28-.87.51-1.07-1.78-.2-3.64-.89-3.64-3.95 0-.87.31-1.59.82-2.15-.08-.2-.36-1.02.08-2.12 0 0 .67-.21 2.2.82.64-.18 1.32-.27 2-.27s1.36.09 2 .27c1.53-1.04 2.2-.82 2.2-.82.44 1.1.16 1.92.08 2.12.51.56.82 1.27.82 2.15 0 3.07-1.87 3.75-3.65 3.95.29.25.54.73.54 1.48 0 1.07-.01 1.93-.01 2.2 0 .21.15.46.55.38A8.01 8.01 0 0016 8c0-4.42-3.58-8-8-8z"/></svg></a></nav>
+</div></header>
+<main>
+
+
+<h1>Getting started</h1>
+<p class="lead">Install MCP Proxy on the machine that runs your Paseo daemon. Each daemon manages its own connections and credentials.</p>
+<h2 id="install">Install from source</h2>
+<p>Use Paseo 0.17 or newer, Git, Node.js 22 and npm. Run these commands as the daemon user in a directory you plan to keep.</p>
+<pre><code>git clone https://github.com/lerenn/paseo-mcp-proxy.git
+cd paseo-mcp-proxy
+npm ci
+paseo plugin install "$PWD"
+paseo plugin ls paseo-mcp-proxy</code></pre>
+<p>Check for <strong>running</strong>, then open <strong>MCP Proxy</strong> in the sidebar or Command Center. Keep the checkout and its dependencies in place so Paseo can reload it.</p>
+<h2>Add a connection</h2>
+<ol class="steps"><li>Open <strong>MCPs</strong>. Select <strong>Global</strong> or a project in the top-right menu.</li>
+<li>Choose <strong>Add MCP</strong> and give it a short name such as <code>docs</code>.</li>
+<li>For a remote service, paste its MCP URL and leave both options on <strong>Auto</strong>. For a local process, select <strong>Local stdio</strong> and enter an executable path and a JSON array of arguments.</li>
+<li>Choose <strong>Save</strong> or <strong>Save and trust</strong>. Review the destination and command first. Local commands run with the daemon’s permissions.</li>
+<li>When prompted, choose <strong>Enter API key</strong> or <strong>Sign in</strong>. The latter opens a choice of your default browser or the Paseo desktop browser.</li></ol>
+<h2>Sign in on a headless daemon</h2>
+<p>If the browser cannot reach the callback on the remote machine, copy the complete redirect URL from its address bar into <strong>Callback URL</strong> and choose <strong>Finish sign-in</strong> within five minutes. Keep this URL private.</p>
+<h2>Verify the connection</h2>
+<p>Look for <strong>Connected</strong> and a tool count on Overview. Open a new agent in the project and ask it to list the tools beginning with <code>docs_</code>. Check Activity after the first call.</p>
+<h2>Update the plugin</h2>
+<p>From the installation directory, run the following commands. Your settings live separately from this checkout.</p>
+<pre><code>git pull --ff-only
+npm ci
+paseo plugin reload paseo-mcp-proxy</code></pre>
+<p><a href="reference.html">Configure global and project MCPs →</a></p></main>
+<footer><span>Paseo MCP Proxy</span><a href="https://paseo.sh">Paseo ↗</a><a href="https://github.com/lerenn/paseo-mcp-proxy/issues">Report an issue ↗</a></footer>
+</body></html>
