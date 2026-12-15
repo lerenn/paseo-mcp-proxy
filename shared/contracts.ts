@@ -100,6 +100,8 @@ export const oauthCallback = z.strictObject({
   url: z.string().refine(validUrl, "Enter an HTTP(S) callback URL."),
   host: z.string().trim().min(1).default("127.0.0.1"),
   port: z.number().int().min(1024).max(65535),
+  // The path the listener receives. Defaults to the path of url; set "/" when a proxy strips its prefix.
+  path: z.string().startsWith("/").optional(),
 });
 export type OAuthCallback = z.infer<typeof oauthCallback>;
 export const config = z
