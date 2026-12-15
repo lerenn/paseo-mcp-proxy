@@ -11,6 +11,9 @@ export function mcpId(displayName: string) {
     .replace(/^-|-$/g, "");
 }
 export const instructionLimit = 500;
+export const callbackUrl = (port: number) => "http://localhost:" + port + "/callback";
+const variable = z.string().regex(/^[A-Za-z_][A-Za-z0-9_]*$/, "Enter an environment variable name, such as MCP_TOKEN.");
+export const reference = /\$\{([A-Za-z_][A-Za-z0-9_]*)\}/g;
 export const definition = z
   .strictObject({
     name,
@@ -20,6 +23,15 @@ export const definition = z
     target: z.string().trim().min(1),
     args: z.array(z.string()).default([]),
     auth: z.enum(["auto", "none", "key", "oauth"]).default("none"),
+    keyEnv: variable.optional(),
+    env: z.record(variable, z.string()).optional(),
+    oauthClient: z
+      .strictObject({
+        id: z.string().trim().min(1, "Enter the OAuth client ID."),
+        secretEnv: variable.optional(),
+        port: z.number().int().min(1024).max(65535),
+      })
+      .optional(),
     header: z
       .string()
       .regex(/^[A-Za-z0-9_-]+$/)
@@ -28,13 +40,22 @@ export const definition = z
     disabled: z.boolean().default(false),
   })
   .superRefine((d, c) => {
-    if (d.transport === "stdio" ? d.auth === "oauth" || d.auth === "auto" : !validUrl(d.target))
+    if (d.keyEnv && d.auth !== "key")
+      c.addIssue({ code: "custom", message: "API key variables require API key authentication." });
+    if (d.env && d.transport !== "stdio") c.addIssue({ code: "custom", message: "Child environment requires stdio." });
+    if (d.oauthClient && d.auth !== "oauth")
+      c.addIssue({ code: "custom", message: "Manual clients require Browser OAuth." });
+    if (
+      d.transport === "stdio"
+        ? d.auth === "oauth" || d.auth === "auto"
+        : !validUrl(d.target) && !d.target.match(reference)
+    )
       c.addIssue({
         code: "custom",
         message: "Use an HTTP(S) URL without credentials or a local command with None or API key.",
       });
   });
-function validUrl(s: string) {
+export function validUrl(s: string) {
   try {
     const u = new URL(s);
     return ["https:", "http:"].includes(u.protocol) && !u.username && !u.password;
@@ -84,6 +105,7 @@ export const change = defineRpc({
       "hide",
       "restore",
       "connect",
+      "disconnect",
       "login",
       "finishLogin",
       "disable",
@@ -94,6 +116,7 @@ export const change = defineRpc({
     id: z.string().optional(),
     server: definition.optional(),
     key: z.string().optional(),
+    clientSecret: z.string().trim().min(1).nullable().optional(),
     callback: z.string().optional(),
   }),
   output: z.object({ url: z.string().optional() }),

@@ -2,6 +2,7 @@ import { setTimeout, clearTimeout } from "node:timers";
 import type { AgentToolDefinition } from "@getpaseo/plugin/server";
 import { z } from "zod";
 import { toolPrefix, toolName, type Row } from "../shared/contracts";
+import { EnvironmentError } from "./environment";
 import { Connection } from "./connection";
 import { digest, Store } from "./store";
 
@@ -32,25 +33,44 @@ export class ProxyRuntime {
     for (const root of roots) {
       try {
         const config = this.store.load(root);
+        const env = this.store.environment(root);
         if (root === scope) disabled = config.disabled;
         for (const server of config.servers) {
           const id = digest(root, server);
-          const trusted = !root || this.store.trusted(id);
           const disabled = this.store.isDisabled(root, server);
-          let connection = disabled ? undefined : this.connections.get(id);
-          if (trusted && !disabled) {
-            active.add(id);
-            if (!connection) {
-              connection = new Connection(
-                server,
-                root,
-                this.store.secret(root, server),
-                () => this.store.persist(),
-                (msg) => this.log(root, server.name, msg),
-              );
-              this.connections.set(id, connection);
+          const disconnected = this.store.isDisconnected(root, server);
+          let connection: Connection | undefined;
+          let trusted = !root;
+          let problem = "";
+          try {
+            trusted = trusted || this.store.trusted(this.store.approval(root, server, env));
+            if (trusted && !disabled && !disconnected) {
+              const resolved = env.resolve(server);
+              const fingerprint = digest(resolved);
+              connection = this.connections.get(id);
+              if (connection && connection.fingerprint !== fingerprint) {
+                this.remove(id);
+                connection = undefined;
+              }
+              if (!connection) {
+                connection = new Connection(
+                  resolved.server,
+                  root,
+                  this.store.secret(root, server, resolved.server),
+                  () => this.store.persist(),
+                  (msg) => this.log(root, server.name, msg),
+                  fingerprint,
+                  resolved.key,
+                  resolved.clientSecret,
+                );
+                this.connections.set(id, connection);
+              }
+              active.add(id);
+              void connection.refresh();
             }
-            void connection.refresh();
+          } catch (error) {
+            if (!(error instanceof EnvironmentError)) throw error;
+            problem = error.message;
           }
           rows.push({
             scope: root,
@@ -58,7 +78,15 @@ export class ProxyRuntime {
             server,
             trusted,
             disabled,
-            status: connection?.status ?? (trusted ? "Disabled" : "Trust required"),
+            status:
+              problem ||
+              (!trusted
+                ? "Trust required"
+                : disabled
+                  ? "Disabled"
+                  : disconnected
+                    ? "Disconnected"
+                    : (connection?.status ?? "Connecting")),
             tools: connection?.tools.map((t) => t.name) ?? [],
           });
         }
@@ -105,6 +133,8 @@ export class ProxyRuntime {
     }
     for (const row of rows) {
       const d = row.server;
+      const endpoint = this.connections.get(row.id)?.d;
+      if (!endpoint) continue;
       const start = result.length;
       for (const tool of this.connections.get(row.id)?.tools ?? []) {
         if (d.disabledTools.includes(tool.name)) continue;
@@ -133,7 +163,11 @@ export class ProxyRuntime {
                 this.store.endpoint(r.scope, r.server) === this.store.endpoint(row.scope, d),
             );
             const c = current && this.connections.get(current.id);
-            if (!c?.client || !c.tools.some((t) => t.name === tool.name))
+            if (
+              !c?.client ||
+              this.store.endpoint(row.scope, endpoint) !== this.store.endpoint(row.scope, c.d) ||
+              !c.tools.some((t) => t.name === tool.name)
+            )
               return { isError: true, text: "MCP tool unavailable. Refresh the session." };
             try {
               const response = await c.client.callTool(

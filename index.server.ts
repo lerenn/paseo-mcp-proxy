@@ -69,7 +69,7 @@ export default function contribute(server: PluginServerContext) {
     if (scope && !rt.projects.has(scope)) throw Error("Unknown project");
     return { ...rt.reconcile(scope, overview), projectNames, unnamedKeys };
   });
-  server.handle(change, async ({ action, name, scope, id, server: d, key, callback }) => {
+  server.handle(change, async ({ action, name, scope, id, server: d, key, clientSecret, callback }) => {
     if (scope && !rt.projects.has(scope)) throw Error("Unknown project");
     const config = store.load(scope);
     const prev = config.servers.find((s) => s.name === name);
@@ -81,23 +81,32 @@ export default function contribute(server: PluginServerContext) {
       if (action === "save" && prev && !id) throw Error("This MCP ID is already in use.");
       if ((prev ? digest(scope, prev) : undefined) !== id) throw Error("Definition changed. Review it again.");
       if (action === "save" && d && d.name === name) {
+        const env = store.environment(scope);
+        const approval = store.approval(scope, d, env);
+        const binding = key || clientSecret !== undefined ? env.resolve(d).server : d;
         config.servers = config.servers.filter((s) => s.name !== name).concat(d);
         store.write(scope, config);
-        if (key && d.auth === "key") {
-          store.secret(scope, d).key = key;
+        if (d.oauthClient && !d.oauthClient.secretEnv && clientSecret !== undefined)
+          store.setClientSecret(scope, d, clientSecret, binding);
+        if (key && d.auth === "key" && !d.keyEnv) {
+          store.secret(scope, d, binding).key = key;
           store.persist();
         }
-        if (scope) store.trust(digest(scope, d), scope);
+        if (scope) store.trust(approval, scope);
         if (id) rt.remove(id);
       } else if (id && prev) {
         if (action === "disable" || action === "enable") store.setDisabled(scope, prev, action === "disable");
-        if (action === "trust" && scope) store.trust(id, scope);
+        if (action === "trust" && scope) store.trust(store.approval(scope, prev), scope);
         if (action === "remove") {
           config.servers = config.servers.filter((s) => s.name !== name);
           store.write(scope, config);
           store.forget(scope, prev);
         }
-        if (action === "connect") rt.remove(id);
+        if (action === "connect" || action === "disconnect") {
+          store.setDisconnected(scope, prev, action === "disconnect");
+          rt.remove(id);
+          if (action === "disconnect") rt.log(scope, name, "Disconnected");
+        }
         if (action === "login" || action === "finishLogin") {
           const c = rt.connections.get(id);
           if (!c || (prev.auth !== "oauth" && prev.auth !== "auto")) throw Error("Enable and trust the server first");

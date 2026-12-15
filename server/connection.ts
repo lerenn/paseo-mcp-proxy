@@ -36,19 +36,22 @@ export class Connection {
     private secret: Secret,
     persist: () => void,
     private log: (message: string) => void,
+    readonly fingerprint = "",
+    private environmentKey?: string,
+    environmentSecret?: string,
   ) {
-    this.login = new Login(secret, persist);
+    this.login = new Login(secret, persist, this.d.oauthClient, environmentSecret);
   }
   private transport(transport: Definition["transport"]) {
     const { target, auth, header, args } = this.d;
-    const key = auth === "key" ? this.secret.key : undefined;
+    const key = auth === "key" ? (this.environmentKey ?? this.secret.key) : undefined;
     if (transport === "stdio")
       return new StdioClientTransport({
         command: target,
         args,
         cwd: this.scope || undefined,
         stderr: "ignore",
-        env: key ? { [header]: key } : undefined,
+        env: key ? { ...this.d.env, [header]: key } : this.d.env,
       });
     const oauth = auth === "oauth" || (auth === "auto" && !!this.secret.tokens);
     const options = {
@@ -116,7 +119,7 @@ export class Connection {
     return this.pending;
   }
   private async sync(transport = this.d.transport): Promise<void> {
-    if (this.d.auth === "key" && !this.secret.key) {
+    if (this.d.auth === "key" && !this.environmentKey && !this.secret.key) {
       this.status = "Key required";
       return;
     }
