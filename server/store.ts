@@ -1,5 +1,6 @@
 import { mkdirSync, readFileSync, renameSync, writeFileSync, lstatSync } from "node:fs";
 import { environment } from "./environment";
+import { readPrivate } from "./private";
 import { join, dirname } from "node:path";
 import { createHash, randomUUID } from "node:crypto";
 import { config, type Definition } from "../shared/contracts";
@@ -40,7 +41,9 @@ export class Store {
     const dir = join(home, "plugin-data/lerenn/paseo-mcp-proxy");
     mkdirSync(dir, { recursive: true, mode: 0o700 });
     this.file = join(dir, "private.json");
-    this.state = { disconnected: {}, disabled: {}, trusted: {}, secrets: {}, ...read(this.file) };
+    // Holds keys and tokens, so it is read only as a private file.
+    const saved = JSON.parse(readPrivate(this.file, 64 * 1024 * 1024) ?? "{}");
+    this.state = { disconnected: {}, disabled: {}, trusted: {}, secrets: {}, ...saved };
   }
   path(scope: string) {
     if (!scope) return join(this.home, "plugins/lerenn/mcp-proxy/config.json");
