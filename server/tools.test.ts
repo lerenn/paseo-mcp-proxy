@@ -9,6 +9,7 @@ import type { AgentToolDefinition, PluginServerContext } from "@getpaseo/plugin/
 import { z } from "zod";
 import { Store } from "./store";
 import { read } from "../shared/contracts";
+import { loopback } from "./tools";
 
 const cleanup: Array<() => unknown> = [];
 afterEach(async () => {
@@ -164,6 +165,8 @@ it("adds an OAuth MCP, signs in through the chat card and calls its tools", asyn
   ]);
   const url = new URL((cards[0] as { item: { data: { url: string } } }).item.data.url);
   expect(started.text).not.toContain(url.href);
+  // The fixture's callback is loopback, so the agent is told how to finish by hand.
+  expect(started.text).toContain("call mcp_proxy_finish_sign_in");
   await turnEnd();
   expect(cards).toHaveLength(1);
   // The card reads its status through the screen's RPC.
@@ -250,4 +253,13 @@ it("changes, removes and validates MCPs through the screen's checks", async () =
     'acme-files · Updated by agent "Docs helper"',
     'acme-files · Added by agent "Docs helper"',
   ]);
+});
+
+it("asks for a pasted callback only when the redirect is loopback", () => {
+  const signIn = (redirect: string) =>
+    "https://auth.example.com/authorize?state=x&redirect_uri=" + encodeURIComponent(redirect);
+  expect(loopback(signIn("http://127.0.0.1:41000/callback"))).toBe(true);
+  expect(loopback(signIn("http://localhost:43127/callback"))).toBe(true);
+  expect(loopback(signIn("https://dev-box.example.ts.net/mcp-callback"))).toBe(false);
+  expect(loopback("https://auth.example.com/authorize")).toBe(false);
 });

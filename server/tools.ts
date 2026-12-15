@@ -58,6 +58,15 @@ async function settle(rt: ProxyRuntime, scope: string, name: string) {
     clearTimeout(timer);
   }
 }
+// Only a loopback callback can be out of the browser's reach, so only then does the user paste it.
+export function loopback(signInUrl: string) {
+  try {
+    const host = new URL(new URL(signInUrl).searchParams.get("redirect_uri") ?? "").hostname;
+    return ["127.0.0.1", "localhost", "[::1]"].includes(host);
+  } catch {
+    return false;
+  }
+}
 function next(r?: Row) {
   if (!r) return "";
   if (r.status === "Sign in required") return " Call mcp_proxy_sign_in to sign in.";
@@ -207,8 +216,11 @@ export function agentTools(runtime: Runtime, taken: Set<string>, capabilities?: 
               title +
               ": " +
               url +
-              "\nAgents opened after sign-in get its tools. If the browser cannot reach the daemon after " +
-              "consent, ask the user for the full address from the browser and call mcp_proxy_finish_sign_in.",
+              "\nAgents opened after sign-in get its tools." +
+              (loopback(url)
+                ? " If the browser cannot reach the daemon after consent, ask the user for the full address from " +
+                  "the browser and call mcp_proxy_finish_sign_in."
+                : ""),
           };
         }),
     }),
