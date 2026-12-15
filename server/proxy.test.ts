@@ -306,8 +306,8 @@ it("routes concurrent sign-ins through a configured external callback", async ()
       oauthClient: { id: "fixed", port: 43127 },
     }),
   ];
-  const oauthCallback = config.parse({ oauthCallback: { url: external, port } }).oauthCallback;
-  expect(oauthCallback).toEqual({ url: external, host: "127.0.0.1", port });
+  const oauthCallback = config.parse({ oauthCallback: { url: external, port, path: "/" } }).oauthCallback;
+  expect(oauthCallback).toEqual({ url: external, host: "127.0.0.1", port, path: "/" });
   store.write("", { servers, disabled: [], oauthCallback });
   rt.reconcile("");
   const connections = servers.map((s) => rt.connections.get(digest("", s))!);
@@ -316,6 +316,11 @@ it("routes concurrent sign-ins through a configured external callback", async ()
   expect(urls.map((u) => u.searchParams.get("client_id"))).toEqual(["client", "fixed"]);
   expect(registered).toEqual([[external]]);
   expect((await fetch(external + "?code=ok&state=wrong")).status).toBe(400);
+  // Only the callback path answers, even while sign-ins are pending.
+  for (const path of ["/other", "/mcp-callback", "/favicon.ico"])
+    expect(
+      (await fetch("http://127.0.0.1:" + port + path + "?code=ok&state=" + urls[0].searchParams.get("state"))).status,
+    ).toBe(404);
   for (const u of urls)
     expect(await (await fetch(external + "?code=ok&state=" + u.searchParams.get("state"))).text()).toContain(
       "Connected",
