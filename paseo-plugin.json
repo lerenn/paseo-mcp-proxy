@@ -1,0 +1,7 @@
+{
+  "id": "paseo-mcp-proxy",
+  "name": "MCP Proxy",
+  "description": "Connect MCPs once and share their tools across agents and projects.",
+  "icon": "assets/icon.png",
+  "requirements": { "paseo": ">=0.17.0" }
+}

@@ -1,0 +1,109 @@
+import { homedir } from "node:os";
+import { join, sep } from "node:path";
+import type { PluginServerContext } from "@getpaseo/plugin/server";
+import type { PaseoApi } from "@getpaseo/client";
+import { read, change } from "./shared/contracts";
+import { Store, digest } from "./server/store";
+import { ProxyRuntime } from "./server/proxy";
+
+export default function contribute(server: PluginServerContext) {
+  const store = new Store(process.env.PASEO_HOME || join(homedir(), ".paseo"));
+  const rt = new ProxyRuntime(store);
+  let last = 0;
+  let unnamedKeys: Record<string, string> = {};
+  let projectNames: Record<string, string> = {};
+  async function discover(api: PaseoApi) {
+    if (Date.now() - last < 30000) return;
+    const { projects } = await api.projects.list();
+    projectNames = Object.fromEntries(
+      projects.map((p) => [p.projectRootPath, p.projectCustomName || p.projectDisplayName]),
+    );
+    unnamedKeys = Object.fromEntries(
+      projects.flatMap((p) =>
+        !p.projectCustomName && p.projectKey?.startsWith("remote:") ? [[p.projectRootPath, p.projectKey]] : [],
+      ),
+    );
+    rt.projects = new Set(Object.keys(projectNames));
+    for (const [id, connection] of rt.connections) {
+      if (connection.scope && !rt.projects.has(connection.scope)) rt.remove(id);
+    }
+    last = Date.now();
+  }
+  rt.reconcile("", true);
+  const timer = setInterval(() => rt.reconcile("", true), 3000);
+  server.addHook("workspace.create.after", async (_event, { paseo }) => {
+    last = 0;
+    await discover(paseo);
+  });
+  server.addHook("agent.open.before", async ({ request }, { paseo }) => {
+    if (request.purpose === "history") return;
+    let scope = "";
+    if (!request.workspaceId) {
+      await discover(paseo).catch(() => {});
+      scope =
+        [...rt.projects]
+          .filter((p) => request.cwd === p || request.cwd.startsWith(p + sep))
+          .sort((a, b) => b.length - a.length)[0] ?? "";
+    } else {
+      const w = await paseo.workspaces
+        .ref(request.workspaceId)
+        .refresh()
+        .catch(() => null);
+      if (!w) return;
+      scope = w.projectRootPath;
+      rt.projects.add(scope);
+    }
+    const tools = await rt.tools(scope, new Set(request.tools.map((t) => t.name)));
+    return { ...request, tools: [...request.tools, ...tools] };
+  });
+  server.handle(read, async ({ scope, overview }, { paseo }) => {
+    await discover(paseo);
+    if (scope && !rt.projects.has(scope)) throw Error("Unknown project");
+    return { ...rt.reconcile(scope, overview), projectNames, unnamedKeys };
+  });
+  server.handle(change, async ({ action, name, scope, id, server: d, key, callback }) => {
+    if (scope && !rt.projects.has(scope)) throw Error("Unknown project");
+    const config = store.load(scope);
+    const prev = config.servers.find((s) => s.name === name);
+    if (action === "hide" || action === "restore") {
+      config.disabled = config.disabled.filter((n) => n !== name);
+      if (action === "hide") config.disabled.push(name);
+      store.write(scope, config);
+    } else {
+      if ((prev ? digest(scope, prev) : undefined) !== id) throw Error("Definition changed. Review it again.");
+      if (action === "save" && d && d.name === name) {
+        config.servers = config.servers.filter((s) => s.name !== name).concat(d);
+        store.write(scope, config);
+        if (key && d.auth === "key") {
+          store.secret(scope, d).key = key;
+          store.persist();
+        }
+        if (scope) store.trust(digest(scope, d), scope);
+        if (id) rt.remove(id);
+      } else if (id && prev) {
+        if (action === "trust" && scope) store.trust(id, scope);
+        if (action === "remove") {
+          config.servers = config.servers.filter((s) => s.name !== name);
+          store.write(scope, config);
+          store.forget(scope, prev);
+        }
+        if (action === "connect") rt.remove(id);
+        if (action === "login" || action === "finishLogin") {
+          const c = rt.connections.get(id);
+          if (!c || (prev.auth !== "oauth" && prev.auth !== "auto")) throw Error("Enable and trust the server first");
+          if (action === "finishLogin") {
+            await c.finishSignIn(callback ?? "");
+            return {};
+          }
+          return { url: await c.signIn() };
+        }
+      } else throw Error("Invalid server");
+    }
+    rt.reconcile(scope);
+    return {};
+  });
+  return () => {
+    clearInterval(timer);
+    rt.close();
+  };
+}

@@ -1,0 +1,84 @@
+import { defineRpc } from "@getpaseo/plugin";
+import { z } from "zod";
+const name = z.string().regex(/^[a-zA-Z0-9-]{1,32}$/);
+export const definition = z
+  .strictObject({
+    name,
+    transport: z.enum(["auto", "http", "sse", "stdio"]),
+    target: z.string().trim().min(1),
+    args: z.array(z.string()).default([]),
+    auth: z.enum(["auto", "none", "key", "oauth"]).default("none"),
+    header: z
+      .string()
+      .regex(/^[A-Za-z0-9_-]+$/)
+      .default("Authorization"),
+    disabledTools: z.array(z.string()).default([]),
+    disabled: z.boolean().default(false),
+  })
+  .superRefine((d, c) => {
+    if (d.transport === "stdio" ? d.auth === "oauth" || d.auth === "auto" : !validUrl(d.target))
+      c.addIssue({
+        code: "custom",
+        message: "Use an HTTP(S) URL without credentials or a local command with None or API key.",
+      });
+  });
+function validUrl(s: string) {
+  try {
+    const u = new URL(s);
+    return ["https:", "http:"].includes(u.protocol) && !u.username && !u.password;
+  } catch {
+    return false;
+  }
+}
+export type Definition = z.infer<typeof definition>;
+export const config = z
+  .strictObject({ servers: z.array(definition).default([]), disabled: z.array(name).default([]) })
+  .refine((v) => new Set(v.servers.map((s) => s.name)).size === v.servers.length);
+const row = z.object({
+  server: definition,
+  scope: z.string(),
+  id: z.string(),
+  trusted: z.boolean(),
+  status: z.string(),
+  tools: z.array(z.string()),
+});
+export type Row = z.infer<typeof row>;
+export const read = defineRpc({
+  name: "mcp-proxy.read",
+  input: z.object({ scope: z.string(), overview: z.boolean().optional() }),
+  output: z.object({
+    projects: z.array(z.string()),
+    unnamedKeys: z.record(z.string(), z.string()),
+    projectNames: z.record(z.string(), z.string()),
+    rows: z.array(row),
+    disabled: z.array(name),
+    activity: z.array(z.string()),
+    errors: z.array(z.string()),
+  }),
+});
+export const change = defineRpc({
+  name: "mcp-proxy.change",
+  input: z.object({
+    action: z.enum(["save", "trust", "remove", "hide", "restore", "connect", "login", "finishLogin"]),
+    scope: z.string(),
+    name,
+    id: z.string().optional(),
+    server: definition.optional(),
+    key: z.string().optional(),
+    callback: z.string().optional(),
+  }),
+  output: z.object({ url: z.string().optional() }),
+});
+
+// Preserve simple names, and distinguish names that would collide after normalization.
+export function toolName(server: string, tool: string) {
+  const raw = server + "_" + tool;
+  if (/^[a-z][a-z0-9_]{0,63}$/.test(raw)) return raw;
+  let hash = 2166136261;
+  for (let i = 0; i < raw.length; i++) hash = Math.imul(hash ^ raw.charCodeAt(i), 16777619);
+  const normalized = raw
+    .toLowerCase()
+    .replace(/[^a-z0-9_]/g, "_")
+    .replace(/^(?=[^a-z])/, "m_");
+  return normalized.slice(0, 55) + "_" + (hash >>> 0).toString(16);
+}
