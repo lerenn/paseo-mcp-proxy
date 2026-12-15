@@ -1,0 +1,143 @@
+import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
+import { randomBytes, timingSafeEqual } from "node:crypto";
+import { readFileSync, writeFileSync, mkdirSync } from "node:fs";
+import { dirname, resolve } from "node:path";
+import { Server } from "@modelcontextprotocol/sdk/server/index.js";
+import { StreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/streamableHttp.js";
+import { CallToolRequestSchema, ListToolsRequestSchema } from "@modelcontextprotocol/sdk/types.js";
+import { z } from "zod";
+import type { AgentToolContext } from "@getpaseo/plugin/server";
+import type { ProxyRuntime } from "./proxy";
+
+// Reads the bearer key, creating a random one readable only by the daemon user on first use.
+export function endpointKey(file: string) {
+  try {
+    return readFileSync(file, "utf8").trim();
+  } catch (e) {
+    if ((e as NodeJS.ErrnoException).code !== "ENOENT") throw e;
+  }
+  mkdirSync(dirname(file), { recursive: true, mode: 0o700 });
+  writeFileSync(file, randomBytes(32).toString("base64url") + "\n", { flag: "wx", mode: 0o600 });
+  return readFileSync(file, "utf8").trim();
+}
+
+// Serves the global scope's effective MCPs to local clients, through the same call path as agent tools.
+export class Endpoint {
+  private listener?: ReturnType<typeof createServer>;
+  private current = "";
+  // Settings whose last start failed, so a retry streak logs once.
+  private failed = "";
+  constructor(
+    private rt: ProxyRuntime,
+    private defaultKeyFile: string,
+  ) {}
+  sync() {
+    let settings: { port: number; keyFile?: string } | undefined;
+    try {
+      settings = this.rt.store.load("").endpoint;
+    } catch {
+      return;
+    }
+    const keyFile = settings && resolve(dirname(this.rt.store.path("")), settings.keyFile ?? this.defaultKeyFile);
+    const next = settings ? JSON.stringify([settings.port, keyFile]) : "";
+    if (next === this.current) return;
+    this.close();
+    this.current = next;
+    if (!settings || !keyFile) {
+      this.failed = "";
+      return;
+    }
+    const port = settings.port;
+    let key: Buffer;
+    try {
+      key = Buffer.from(endpointKey(keyFile));
+    } catch {
+      this.rt.log("", "endpoint", "Cannot read or create the key file");
+      return;
+    }
+    const listener = (this.listener = createServer((req, res) => {
+      void this.handle(req, res, key, port).catch(() => {
+        if (!res.headersSent) res.writeHead(500).end();
+      });
+    }));
+    // A busy port is retried on every sync until it frees up, e.g. after a restart race.
+    listener.once("error", (error: NodeJS.ErrnoException) => {
+      if (this.failed !== next)
+        this.rt.log(
+          "",
+          "endpoint",
+          error.code === "EADDRINUSE" ? "Port " + port + " in use" : "Cannot listen on port " + port,
+        );
+      this.failed = next;
+      if (this.listener === listener) this.close();
+    });
+    listener.listen(port, "127.0.0.1", () => {
+      this.rt.log("", "endpoint", (this.failed === next ? "Listening again on " : "Listening on ") + url(port));
+      this.failed = "";
+    });
+  }
+  private async handle(req: IncomingMessage, res: ServerResponse, key: Buffer, port: number) {
+    const given = Buffer.from(/^Bearer (.+)$/.exec(req.headers.authorization ?? "")?.[1] ?? "");
+    if (given.length !== key.length || !timingSafeEqual(given, key)) {
+      res.writeHead(401, { "WWW-Authenticate": "Bearer" }).end();
+      return;
+    }
+    if (new URL(req.url ?? "/", "http://127.0.0.1").pathname !== "/mcp") {
+      res.writeHead(404).end();
+      return;
+    }
+    if (req.method !== "POST") {
+      res.writeHead(405, { Allow: "POST" }).end();
+      return;
+    }
+    // Stateless: each request lists the tools current at that moment.
+    let mode: "all" | "search" | undefined;
+    try {
+      mode = this.rt.store.load("").endpoint?.tools;
+    } catch {}
+    const { tools, instructions } = await this.rt.session("", new Set(), "endpoint", mode);
+    const mcp = new Server(
+      { name: "paseo-mcp-proxy", version: "1" },
+      { capabilities: { tools: {} }, ...(instructions.length ? { instructions: instructions.join("\n\n") } : {}) },
+    );
+    mcp.setRequestHandler(ListToolsRequestSchema, () => ({
+      tools: tools.map((t) => ({
+        name: t.name,
+        description: t.description,
+        inputSchema: z.toJSONSchema(t.input) as { type: "object" },
+      })),
+    }));
+    mcp.setRequestHandler(CallToolRequestSchema, async ({ params }, extra) => {
+      const tool = tools.find((t) => t.name === params.name);
+      if (!tool) return { isError: true, content: [{ type: "text", text: "MCP tool unavailable." }] };
+      const input = tool.input.safeParse(params.arguments ?? {});
+      if (!input.success) return { isError: true, content: [{ type: "text", text: input.error.message }] };
+      const result = await tool.execute(input.data, { signal: extra.signal } as AgentToolContext);
+      return {
+        content: [{ type: "text", text: result.text ?? "" }],
+        ...(result.structuredContent ? { structuredContent: result.structuredContent } : {}),
+        isError: !!result.isError,
+      };
+    });
+    const transport = new StreamableHTTPServerTransport({
+      sessionIdGenerator: undefined,
+      enableJsonResponse: true,
+      enableDnsRebindingProtection: true,
+      allowedHosts: ["127.0.0.1:" + port, "localhost:" + port],
+    });
+    res.on("close", () => {
+      void transport.close();
+      void mcp.close();
+    });
+    await mcp.connect(transport);
+    await transport.handleRequest(req, res);
+  }
+  close() {
+    this.listener?.closeAllConnections();
+    this.listener?.close();
+    this.listener = undefined;
+    this.current = "";
+  }
+}
+
+export const url = (port: number) => "http://127.0.0.1:" + port + "/mcp";
