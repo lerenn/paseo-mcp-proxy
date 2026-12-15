@@ -330,6 +330,58 @@ it("routes concurrent sign-ins through a configured external callback", async ()
     connections[0].finishSignIn(external + "?code=ok&state=" + urls[0].searchParams.get("state")),
   ).rejects.toThrow("Invalid");
 });
+it("cancels one sign-in on the external callback and closes it after the last one ends", async () => {
+  const { store, rt } = setup();
+  let origin = "";
+  origin = await listen(
+    createServer(async (req, res) => {
+      res.setHeader("content-type", "application/json");
+      let body = "";
+      for await (const part of req) body += part;
+      if (req.url?.includes("oauth-protected-resource"))
+        res.end(JSON.stringify({ resource: origin, authorization_servers: [origin] }));
+      else if (req.url?.includes("well-known"))
+        res.end(
+          JSON.stringify({
+            issuer: origin,
+            authorization_endpoint: origin + "/authorize",
+            token_endpoint: origin + "/token",
+            registration_endpoint: origin + "/register",
+            response_types_supported: ["code"],
+            code_challenge_methods_supported: ["S256"],
+          }),
+        );
+      else if (req.url === "/register") res.end(JSON.stringify({ ...JSON.parse(body), client_id: "client" }));
+      else if (req.url === "/token") res.end(JSON.stringify({ access_token: "token", token_type: "Bearer" }));
+      else res.writeHead(401, { "www-authenticate": "Bearer" }).end();
+    }),
+  );
+  const temp = createServer();
+  const port = Number(new URL(await listen(temp)).port);
+  await new Promise<void>((resolve) => temp.close(() => resolve()));
+  const external = "http://127.0.0.1:" + port + "/callback";
+  const servers = ["one", "two"].map((name) =>
+    definition.parse({ name, transport: "http", target: origin, auth: "oauth" }),
+  );
+  const oauthCallback = config.parse({ oauthCallback: { url: external, port } }).oauthCallback;
+  store.write("", { servers, disabled: [], oauthCallback });
+  rt.reconcile("");
+  const connections = servers.map((s) => rt.connections.get(digest("", s))!);
+  expect(connections[0].cancelSignIn()).toBe(false);
+  const urls = (await Promise.all(connections.map((c) => c.signIn()))).map((u) => new URL(u));
+  const callback = (u: URL) => external + "?code=ok&state=" + u.searchParams.get("state");
+  expect(connections[0].cancelSignIn()).toBe(true);
+  expect(rt.reconcile("").rows.map((r) => [r.status, r.signInCancelled])).toEqual([
+    ["Sign in required", true],
+    ["Signing in", undefined],
+  ]);
+  // The other sign-in keeps the shared listener, which no longer accepts the cancelled one.
+  expect((await fetch(callback(urls[0]))).status).toBe(400);
+  expect(connections[1].cancelSignIn()).toBe(true);
+  await expect(fetch(callback(urls[1]))).rejects.toThrow();
+  expect(rt.reconcile("").rows.map((r) => r.status)).toEqual(["Sign in required", "Sign in required"]);
+  expect(store.isDisconnected("", servers[0])).toBe(false);
+});
 it("generates valid and distinct Paseo names", () => {
   expect(toolName("linear", "list_issues")).toBe("linear_list_issues");
   expect(toolName("9-server", "A.B".repeat(50))).toMatch(/^[a-z][a-z0-9_]{0,63}$/);
