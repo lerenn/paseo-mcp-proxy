@@ -10,7 +10,7 @@ import { z } from "zod";
 import type { AgentToolContext } from "@getpaseo/plugin/server";
 import { Store, digest } from "./store";
 import { ProxyRuntime } from "./proxy";
-import { toolName, definition } from "../shared/contracts";
+import { mcpId, toolName, definition } from "../shared/contracts";
 import { auth } from "@modelcontextprotocol/sdk/client/auth.js";
 import { Login } from "./oauth";
 
@@ -71,19 +71,32 @@ it.each([
     }),
   );
   cleanup.push(() => mcp.close());
-  const d = definition.parse({ name: "test", transport: mode, target, auth: "key" });
+  const d = definition.parse({
+    name: "test",
+    transport: mode,
+    target,
+    auth: "key",
+    instructions: "Use for shared docs.",
+  });
   store.secret("", d).key = "fixture";
   store.write("", { servers: [d], disabled: [] });
-  const [tool] = await rt.tools(scope, new Set());
+  const {
+    tools: [tool],
+  } = await rt.session(scope, new Set());
   expect(tool?.name).toBe("test_echo");
+  expect((await rt.session(scope, new Set())).instructions).toEqual([
+    "MCP test (tools beginning with test_, e.g. test_echo)\nUse for shared docs.",
+  ]);
+  expect((await rt.session(scope, new Set(["test_echo"]))).instructions).toEqual([]);
   expect(tool.input.safeParse({}).success).toBe(false);
   expect((await tool.execute({ word: "hello" }, context)).text).toContain("hello");
   store.write(scope, { disabled: ["test"], servers: [] });
   expect((await tool.execute({}, context)).isError).toBe(true);
-  expect((await rt.tools("", new Set())).length).toBe(1);
+  expect((await rt.session("", new Set())).tools.length).toBe(1);
   store.write(scope, { servers: [d], disabled: [] });
   expect((await tool.execute({}, context)).isError).toBe(true);
   expect(rt.connections.size).toBe(1);
+  expect((await rt.session(scope, new Set())).instructions).toEqual([]);
   expect(store.secret(scope, d).key).toBeUndefined();
   expect(readFileSync(store.path(scope), "utf8")).not.toContain("fixture");
 });
@@ -98,21 +111,34 @@ it("requires trust before starting stdio and revokes tools on file changes", asy
  method==="tools/list"?{tools:[{name:"cwd",inputSchema:{type:"object"}}]}:{content:[{type:"text",text:process.cwd()}]}
  console.log(JSON.stringify({jsonrpc:"2.0",id,result}))
  })`;
-  const d = definition.parse({ name: "local", transport: "stdio", target: process.execPath, args: ["-e", script] });
+  const d = definition.parse({
+    name: "local",
+    instructions: "Project only.",
+    transport: "stdio",
+    target: process.execPath,
+    args: ["-e", script],
+  });
   store.write(scope, { servers: [d], disabled: [] });
-  expect(await rt.tools(scope, new Set())).toEqual([]);
+  expect(await rt.session(scope, new Set())).toEqual({ tools: [], instructions: [] });
   expect(rt.connections.size).toBe(0);
   store.trust(digest(scope, d), scope);
   expect(new ProxyRuntime(new Store(dir)).projects.has(scope)).toBe(true);
   expect(new Store(dir).trusted(digest(scope, d))).toBe(true);
-  const [tool] = await rt.tools(scope, new Set());
+  const {
+    tools: [tool],
+  } = await rt.session(scope, new Set());
   expect((await tool.execute({}, context)).text).toContain(scope);
-  store.write(scope, { servers: [{ ...d, args: [] }], disabled: [] });
+  expect((await rt.session(scope, new Set())).instructions[0]).toContain("Project only.");
+  store.setDisabled(scope, d, true);
+  expect((await rt.session(scope, new Set())).instructions).toEqual([]);
+  store.setDisabled(scope, d, false);
+  store.write(scope, { servers: [{ ...d, instructions: "Changed guidance." }], disabled: [] });
   expect((await tool.execute({}, context)).isError).toBe(true);
   expect(rt.connections.size).toBe(0);
 });
 it.each(["browser", "manual"])("completes OAuth with a validated %s callback and PKCE", async (mode) => {
-  const { store } = setup();
+  const { store, rt } = setup();
+  let revoked = false;
   let origin = "";
   let challenge = "";
   origin = await listen(
@@ -140,6 +166,10 @@ it.each(["browser", "manual"])("completes OAuth with a validated %s callback and
         for await (const part of req) body += part;
         const form = new URLSearchParams(body);
         if (form.get("refresh_token") === "refresh") {
+          if (revoked) {
+            res.writeHead(400).end(JSON.stringify({ error: "invalid_grant" }));
+            return;
+          }
           res.end(JSON.stringify({ access_token: "renewed", token_type: "Bearer" }));
           return;
         }
@@ -147,10 +177,15 @@ it.each(["browser", "manual"])("completes OAuth with a validated %s callback and
         const { createHash } = await import("node:crypto");
         challenge = createHash("sha256").update(verifier).digest("base64url");
         res.end(JSON.stringify({ access_token: "token", token_type: "Bearer", refresh_token: "refresh" }));
-      } else res.writeHead(404).end();
+      } else res.writeHead(401, { "www-authenticate": "Bearer" }).end();
     }),
   );
-  const d = definition.parse({ target: origin, name: "auth", auth: "oauth", transport: "http" });
+  const d = definition.parse({
+    target: origin,
+    name: "auth",
+    auth: mode === "manual" ? "auto" : "oauth",
+    transport: "http",
+  });
   const login = new Login(store.secret("", d), () => store.persist());
   cleanup.push(() => login.close());
   const url = new URL(await login.begin(origin, () => {}));
@@ -168,6 +203,11 @@ it.each(["browser", "manual"])("completes OAuth with a validated %s callback and
   expect(await auth(login, { serverUrl: origin })).toBe("AUTHORIZED");
   expect(login.tokens()?.access_token).toBe("renewed");
   expect(login.tokens()?.refresh_token).toBe("refresh");
+  revoked = true;
+  store.write("", { servers: [d], disabled: [] });
+  await rt.session("", new Set());
+  expect(rt.reconcile("").rows[0].status).toBe("Sign in required");
+  expect(rt.attentionCount()).toBe(1);
 });
 it("generates valid and distinct Paseo names", () => {
   expect(toolName("linear", "list_issues")).toBe("linear_list_issues");
@@ -229,7 +269,122 @@ it.each([
   );
   const d = definition.parse({ name: "test", transport: "auto", target, auth: "auto" });
   store.write("", { servers: [d], disabled: [] });
-  await rt.tools("", new Set());
+  await rt.session("", new Set());
   expect(rt.reconcile("").rows[0].status).toBe(status);
   expect(headers).toEqual([""]);
+});
+
+it("normalizes separators and keeps credentials across display name edits", () => {
+  expect(mcpId(" -- Démo  /  API___--- v2 !!! ")).toBe("demo-api-v2");
+  expect(mcpId("! / -")).toBe("");
+  const { store } = setup();
+  const legacy = definition.parse({ name: "Linear", target: "https://example.org", transport: "http", auth: "key" });
+  expect(legacy.name).toBe("Linear");
+  store.secret("", legacy).key = "fixture";
+  expect(store.secret("", { ...legacy, displayName: "Linear (Dev)", instructions: "Use for issues." }).key).toBe(
+    "fixture",
+  );
+});
+
+it("counts sign-ins and persists local toggles through RPC without writing either config", async () => {
+  const { dir, store, scope } = setup();
+  const d = definition.parse({ name: "docs", transport: "http", target: "https://example.org", auth: "oauth" });
+  const roots = ["", scope];
+  for (const root of roots) store.write(root, { servers: [d], disabled: [] });
+  store.trust(digest(scope, d), scope);
+  const files = () => roots.map((root) => readFileSync(store.path(root), "utf8"));
+  const before = files();
+  const { default: contribute } = await import("../index.server");
+  const { attention, change, read } = await import("../shared/contracts");
+  const handlers = new Map<unknown, Function>();
+  const previous = process.env.PASEO_HOME;
+  process.env.PASEO_HOME = dir;
+  let stop;
+  try {
+    stop = contribute({
+      addHook() {},
+      handle(contract: unknown, fn: Function) {
+        handlers.set(contract, fn);
+      },
+    } as unknown as import("@getpaseo/plugin/server").PluginServerContext);
+  } finally {
+    if (previous === undefined) delete process.env.PASEO_HOME;
+    else process.env.PASEO_HOME = previous;
+  }
+  cleanup.push(stop);
+  const ctx = {
+    paseo: { projects: { list: async () => ({ projects: [{ projectRootPath: scope, projectDisplayName: "Demo" }] }) } },
+  };
+  const count = async () => (await handlers.get(attention)!({}, ctx)).count;
+  const toggle = async (scope: string, action: string) =>
+    handlers.get(change)!(change.input.parse({ scope, name: d.name, id: digest(scope, d), action }), ctx);
+  expect(await count()).toBe(2);
+  await toggle(scope, "disable");
+  expect(await count()).toBe(1);
+  expect(new Store(dir).isDisabled(scope, d)).toBe(true);
+  expect(new Store(dir).isDisabled("", d)).toBe(false);
+  const result = await handlers.get(read)!({ scope }, ctx);
+  expect(result.rows.map((r: { status: string }) => r.status)).toEqual(["Sign in required", "Disabled"]);
+  await toggle("", "disable");
+  expect(await count()).toBe(0);
+  await toggle(scope, "enable");
+  expect(await count()).toBe(1);
+  expect(files()).toEqual(before);
+});
+
+it("accepts up to 500 characters of optional agent guidance", () => {
+  const d = { name: "docs", transport: "http", target: "https://example.org" };
+  expect(definition.parse({ ...d, instructions: "a".repeat(500) }).instructions).toHaveLength(500);
+  expect(definition.safeParse({ ...d, instructions: "a".repeat(501) }).success).toBe(false);
+  expect(definition.parse(d).instructions).toBeUndefined();
+});
+
+it("appends only the project guidance to the open hook and preserves other prompts", async () => {
+  const { dir, store, scope } = setup();
+  const script = `require("node:readline").createInterface({input:process.stdin}).on("line",line=>{
+ const {id,method,params}=JSON.parse(line)
+ if(id==null)return
+ const result=method==="initialize"?{protocolVersion:params.protocolVersion,capabilities:{tools:{}},serverInfo:{name:"fixture",version:"1"}}:
+ {tools:["search","list"].map(name=>({name,inputSchema:{type:"object"}}))}
+ console.log(JSON.stringify({jsonrpc:"2.0",id,result}))
+ })`;
+  const d = definition.parse({
+    name: "annie-dev",
+    instructions: "Dev infrastructure only.",
+    transport: "stdio",
+    target: process.execPath,
+    args: ["-e", script],
+  });
+  store.write("", { servers: [{ ...d, instructions: "Global guidance." }], disabled: [] });
+  store.write(scope, { servers: [d], disabled: [] });
+  store.trust(digest(scope, d), scope);
+  const { default: contribute } = await import("../index.server");
+  const hooks = new Map<string, Function>();
+  const previous = process.env.PASEO_HOME;
+  process.env.PASEO_HOME = dir;
+  try {
+    cleanup.push(
+      contribute({
+        handle() {},
+        addHook(name: string, fn: Function) {
+          hooks.set(name, fn);
+        },
+      } as unknown as import("@getpaseo/plugin/server").PluginServerContext),
+    );
+  } finally {
+    if (previous === undefined) delete process.env.PASEO_HOME;
+    else process.env.PASEO_HOME = previous;
+  }
+  const request = {
+    workspaceId: "workspace",
+    purpose: "interactive",
+    tools: [],
+    appendSystemPrompt: ["Existing prompt"],
+  };
+  const ctx = { paseo: { workspaces: { ref: () => ({ refresh: async () => ({ projectRootPath: scope }) }) } } };
+  const result = await hooks.get("agent.open.before")!({ request }, ctx);
+  expect(result.tools).toHaveLength(2);
+  expect(result.appendSystemPrompt).toEqual(["Existing prompt", expect.stringContaining("Dev infrastructure only.")]);
+  expect(result.appendSystemPrompt[1]).toContain("annie_dev_");
+  expect(result.appendSystemPrompt[1]).toContain(result.tools[0].name);
 });

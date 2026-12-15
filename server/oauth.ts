@@ -4,6 +4,7 @@ import { createServer } from "node:http";
 import { auth, type OAuthClientProvider } from "@modelcontextprotocol/sdk/client/auth.js";
 import type { Secret } from "./store";
 
+export class SignInRequired extends Error {}
 export class Login implements OAuthClientProvider {
   private complete?: (code: string) => Promise<boolean>;
   private verifier = "";
@@ -57,7 +58,7 @@ export class Login implements OAuthClientProvider {
     return this.verifier;
   }
   redirectToAuthorization(url: URL) {
-    if (!this.listener) throw Error("Sign in required");
+    if (!this.listener) throw new SignInRequired("Sign in required");
     this.url = url.href;
   }
   close() {

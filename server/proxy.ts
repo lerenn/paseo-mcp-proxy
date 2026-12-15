@@ -1,7 +1,7 @@
 import { setTimeout, clearTimeout } from "node:timers";
 import type { AgentToolDefinition } from "@getpaseo/plugin/server";
 import { z } from "zod";
-import { toolName, type Row } from "../shared/contracts";
+import { toolPrefix, toolName, type Row } from "../shared/contracts";
 import { Connection } from "./connection";
 import { digest, Store } from "./store";
 
@@ -36,8 +36,9 @@ export class ProxyRuntime {
         for (const server of config.servers) {
           const id = digest(root, server);
           const trusted = !root || this.store.trusted(id);
-          let connection = this.connections.get(id);
-          if (trusted && !server.disabled) {
+          const disabled = this.store.isDisabled(root, server);
+          let connection = disabled ? undefined : this.connections.get(id);
+          if (trusted && !disabled) {
             active.add(id);
             if (!connection) {
               connection = new Connection(
@@ -56,6 +57,7 @@ export class ProxyRuntime {
             id,
             server,
             trusted,
+            disabled,
             status: connection?.status ?? (trusted ? "Disabled" : "Trust required"),
             tools: connection?.tools.map((t) => t.name) ?? [],
           });
@@ -73,6 +75,11 @@ export class ProxyRuntime {
       activity: this.activity.filter((a) => a.includes(" · Global · ") || (scope && a.includes(" · " + scope + " · "))),
     };
   }
+  attentionCount() {
+    return [...this.connections.values()].filter(
+      (c) => c.status === "Sign in required" || c.status === "Authentication required",
+    ).length;
+  }
   effective(scope: string) {
     const { rows, errors, disabled } = this.reconcile(scope);
     if (errors.length) return [];
@@ -81,8 +88,9 @@ export class ProxyRuntime {
         r.scope || (!disabled.includes(r.server.name) && !rows.some((p) => p.scope && p.server.name === r.server.name)),
     );
   }
-  async tools(scope: string, taken: Set<string>) {
+  async session(scope: string, taken: Set<string>) {
     const result: AgentToolDefinition[] = [];
+    const instructions: string[] = [];
     const rows = this.effective(scope);
     let timer: NodeJS.Timeout | number | undefined;
     try {
@@ -97,6 +105,7 @@ export class ProxyRuntime {
     }
     for (const row of rows) {
       const d = row.server;
+      const start = result.length;
       for (const tool of this.connections.get(row.id)?.tools ?? []) {
         if (d.disabledTools.includes(tool.name)) continue;
         const name = toolName(d.name, tool.name);
@@ -119,7 +128,7 @@ export class ProxyRuntime {
               (r) =>
                 r.trusted &&
                 r.scope === row.scope &&
-                !r.server.disabled &&
+                !r.disabled &&
                 !r.server.disabledTools.includes(tool.name) &&
                 this.store.endpoint(r.scope, r.server) === this.store.endpoint(row.scope, d),
             );
@@ -138,14 +147,20 @@ export class ProxyRuntime {
                 structuredContent: response.structuredContent,
                 isError: !!response.isError,
               };
-            } catch {
+            } catch (error) {
+              c.checkAuthentication(error);
               this.log(scope, d.name, tool.name + " failed");
               return { isError: true, text: "MCP call failed or cancelled." };
             }
           },
         });
       }
+      if (result.length > start && d.instructions) {
+        instructions.push(
+          `MCP ${d.name} (tools beginning with ${toolPrefix(d.name)}, e.g. ${result[start].name})\n${d.instructions}`,
+        );
+      }
     }
-    return result;
+    return { tools: result, instructions };
   }
 }

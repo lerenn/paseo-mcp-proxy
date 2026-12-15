@@ -22,12 +22,16 @@ export function digest(...values: unknown[]) {
 }
 export class Store {
   private file: string;
-  private state: { trusted: Record<string, string>; secrets: Record<string, Secret> };
+  private state: {
+    disabled: Record<string, boolean>;
+    trusted: Record<string, string>;
+    secrets: Record<string, Secret>;
+  };
   constructor(private home: string) {
     const dir = join(home, "plugin-data/lerenn/paseo-mcp-proxy");
     mkdirSync(dir, { recursive: true, mode: 0o700 });
     this.file = join(dir, "private.json");
-    this.state = { trusted: {}, secrets: {}, ...read(this.file) };
+    this.state = { disabled: {}, trusted: {}, secrets: {}, ...read(this.file) };
   }
   path(scope: string) {
     if (!scope) return join(this.home, "plugins/lerenn/mcp-proxy/config.json");
@@ -60,13 +64,23 @@ export class Store {
       this.persist();
     }
   }
+  isDisabled(scope: string, d: Definition) {
+    return this.state.disabled[digest(scope, d.name)] ?? d.disabled;
+  }
+  setDisabled(scope: string, d: Definition, disabled: boolean) {
+    const key = digest(scope, d.name);
+    if (disabled === d.disabled) delete this.state.disabled[key];
+    else this.state.disabled[key] = disabled;
+    this.persist();
+  }
   forget(scope: string, d: Definition) {
+    delete this.state.disabled[digest(scope, d.name)];
     delete this.state.trusted[digest(scope, d)];
     delete this.state.secrets[this.endpoint(scope, d)];
     this.persist();
   }
   endpoint(scope: string, d: Definition) {
-    const { disabled, disabledTools, ...endpoint } = d;
+    const { disabled, disabledTools, displayName, instructions, ...endpoint } = d;
     return digest(scope, endpoint);
   }
   secret(scope: string, d: Definition) {

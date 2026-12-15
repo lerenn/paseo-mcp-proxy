@@ -6,13 +6,23 @@ import {
   openExternalUrl,
   type PluginScreenProps,
   type PluginSidebarItemProps,
+  type PluginIconProps,
 } from "@getpaseo/plugin/client";
 import { Icon, ScrollView, SidebarRow } from "@getpaseo/plugin/client/ui";
 import { useQuery, useMutation } from "@tanstack/react-query";
 import { useState } from "react";
-import { Pressable, Text, TextInput, View } from "react-native";
-import { mcpIcon } from "./icons";
-import { change, read, definition, type Definition, type Row } from "../shared/contracts";
+import { Platform, Pressable, Text, TextInput, View } from "react-native";
+import { mcpIcon, normalViewIcon, compactViewIcon } from "./icons";
+import {
+  attention,
+  change,
+  read,
+  definition,
+  instructionLimit,
+  mcpId,
+  type Definition,
+  type Row,
+} from "../shared/contracts";
 
 export const SCREEN_ID = "mcp-proxy";
 const TABS = [
@@ -21,19 +31,60 @@ const TABS = [
   { id: "activity", label: "Activity", icon: "Activity" },
 ] as const;
 type TabId = (typeof TABS)[number]["id"];
-export function McpProxySidebarItem({ currentScreen, openScreen }: PluginSidebarItemProps) {
+export function McpProxySidebarItem({ host, theme, currentScreen, openScreen }: PluginSidebarItemProps) {
+  const countRpc = useRpc(attention);
+  const { data } = useQuery({
+    queryKey: ["mcp-proxy-attention", host.id],
+    queryFn: () => countRpc({}),
+    refetchInterval: 5000,
+  });
+  const count = data?.count ?? 0;
   return (
     <SidebarRow
-      icon={{ svg: mcpIcon }}
       label="MCP Proxy"
+      icon={
+        count === 0
+          ? { svg: mcpIcon }
+          : ({ size, color }: PluginIconProps) => (
+              <View style={{ width: size, height: size }}>
+                <Icon icon={{ svg: mcpIcon }} size={size} color={color} />
+                <View
+                  accessibilityLabel={count === 1 ? "1 MCP needs sign-in" : count + " MCPs need sign-in"}
+                  style={{
+                    position: "absolute",
+                    top: -7,
+                    right: -7,
+                    backgroundColor: theme.colors.statusWarning,
+                    borderColor: theme.colors.surface0,
+                    borderWidth: 1,
+                    minWidth: 15,
+                    height: 15,
+                    borderRadius: 8,
+                    paddingHorizontal: 2,
+                    alignItems: "center",
+                    justifyContent: "center",
+                  }}
+                >
+                  <Text style={{ fontWeight: "700", fontSize: 10, lineHeight: 13, color: "#161616" }}>
+                    {count > 99 ? "99+" : count}
+                  </Text>
+                </View>
+              </View>
+            )
+      }
       active={currentScreen?.screenId === SCREEN_ID}
       onPress={() => openScreen({ screenId: SCREEN_ID })}
     />
   );
 }
 
+const columns = ["MCP", "Scope", "Status", "Tools"] as const;
+type Column = (typeof columns)[number];
+
 export function McpProxyScreen({ theme, layout, host, navigation }: PluginScreenProps) {
   const [tab, setTab] = useState<TabId>("overview");
+  const [sort, setSort] = useState<{ column: Column; descending: boolean }>({ column: "MCP", descending: false });
+  const [compact, setCompact] = useState(false);
   const [titleHeight, setTitleHeight] = useState(34);
   const [projectsOpen, setProjectsOpen] = useState(false);
   const [scope, setScope] = useState("");
@@ -45,7 +96,7 @@ export function McpProxyScreen({ theme, layout, host, navigation }: PluginScreen
   const [callback, setCallback] = useState({ id: "", value: "" });
   const workspaces = useWorkspaces({ where: (w) => !w.background });
   const matching = useWorkspaces({ hosts: [host.id], where: (w) => !w.background && w.projectRootPath === scope });
-  const workspace = matching[0] ?? workspaces.find((w) => w.hostId === host.id) ?? workspaces[0];
+  const workspace = matching.find((w) => w.hostId === host.id) ?? workspaces.find((w) => w.hostId === host.id);
   const [more, setMore] = useState("");
   const [confirm, setConfirm] = useState("");
   const get = useRpc(read),
@@ -57,14 +108,37 @@ export function McpProxyScreen({ theme, layout, host, navigation }: PluginScreen
     queryFn: () => get(filter),
     refetchInterval: 3000,
   });
+  const browserRoot = scope || query.data?.projects[0];
+  const canBrowse = !!navigation?.openBrowser && !!(workspace || browserRoot);
   const mutation = useMutation({
     mutationFn: async ({ browser, ...input }: Parameters<typeof update>[0] & { browser?: "default" | "paseo" }) => {
-      const response = await update(input);
-      if (!response.url) return;
-      if (browser === "paseo") {
-        if (!navigation?.openBrowser || !workspace) throw Error("Paseo browser requires a desktop workspace.");
-        navigation.openBrowser({ url: response.url, workspaceId: workspace.id, serverId: workspace.hostId });
-      } else await openExternalUrl(response.url);
+      if (browser !== "paseo") {
+        const response = await update(input);
+        if (response.url) await openExternalUrl(response.url);
+        return;
+      }
+      if (!navigation?.openBrowser || (!workspace && !browserRoot))
+        throw Error("Paseo browser requires a project on this daemon.");
+      // Paseo selects the browser network from the owning workspace's host.
+      const workspaceId = workspace?.id ?? (await getPaseoClient(host.id).workspaces.open(browserRoot!)).id;
+      const { url } = await update(input);
+      if (!url) return;
+      for (let attempt = 0; ; attempt++) {
+        try {
+          navigation.openBrowser({ url, workspaceId, serverId: host.id });
+          return;
+        } catch (error) {
+          // The new workspace may take a moment to appear in the desktop session.
+          if (
+            workspace ||
+            attempt >= 15 ||
+            !(error instanceof Error) ||
+            !error.message.includes("Workspace is unavailable")
+          )
+            throw error;
+          await new Promise((resolve) => setTimeout(resolve, 200));
+        }
+      }
     },
     onSuccess: () => {
       reset();
@@ -124,6 +198,26 @@ export function McpProxyScreen({ theme, layout, host, navigation }: PluginScreen
     aliases.data?.[value] ||
     data?.projectNames?.[value] ||
     (value ? value.split(/[\\/]/).filter(Boolean).slice(-2).join("/") : "Global");
+  function compareRows(a: Row, b: Row) {
+    const byName = (a.server.displayName ?? a.server.name).localeCompare(
+      b.server.displayName ?? b.server.name,
+      undefined,
+      { sensitivity: "base", numeric: true },
+    );
+    let order = byName;
+    switch (sort.column) {
+      case "Scope":
+        order = scopeLabel(a.scope).localeCompare(scopeLabel(b.scope));
+        break;
+      case "Status":
+        order = a.status.localeCompare(b.status);
+        break;
+      case "Tools":
+        order = a.tools.length - b.tools.length;
+        break;
+    }
+    return (sort.descending ? -order : order) || byName;
+  }
   const label = (title: string, strong = false) => (
     <Text
       selectable
@@ -192,6 +286,10 @@ export function McpProxyScreen({ theme, layout, host, navigation }: PluginScreen
   }
   function save() {
     if (!d) return;
+    if (!(d.displayName ?? d.name).trim()) return setError("Enter a display name.");
+    if (!d.name) return setError("Include at least one letter from A to Z or a digit to generate an ID.");
+    if (!edit?.row?.id && rows.some((r) => r.scope === scope && r.server.name === d.name))
+      return setError("An MCP with ID " + d.name + " already exists here. Choose a different display name.");
     if (
       d.auth === "key" &&
       !key &&
@@ -214,29 +312,59 @@ export function McpProxyScreen({ theme, layout, host, navigation }: PluginScreen
   function serverCard(r: Row) {
     const s = r.server;
     const local = r.scope === scope;
-    const action = (action: "trust" | "connect" | "login" | "remove" | "hide" | "restore") =>
+    const action = (action: "trust" | "connect" | "login" | "remove" | "hide" | "restore" | "disable" | "enable") =>
       mutation.mutate({ scope, action, id: r.id, name: s.name });
     const menu = browserMenu === r.id;
     const login = (browser: "default" | "paseo") => {
       setBrowserMenu("");
       mutation.mutate({ scope, action: "login", id: r.id, name: s.name, browser });
     };
-    const toggle = (server: Definition) => mutation.mutate({ action: "save", scope, name: s.name, id: r.id, server });
+
+    const dense = compact && r.trusted && r.status !== "Signing in";
     const override = rows.some((p) => p.scope && p.server.name === s.name);
     return (
-      <View style={[card, menu && { zIndex: 10 }]} key={r.id}>
-        <View style={line}>
-          {label(s.name, true)}
-          {label(s.transport.toUpperCase() + " · " + (local ? (scope ? "Project" : "Global") : "Inherited"))}
+      <View
+        style={[
+          card,
+          dense && { ...line, paddingVertical: 7, paddingHorizontal: 12, justifyContent: "space-between" },
+          menu && { zIndex: 10 },
+        ]}
+        key={r.id}
+      >
+        <View style={[line, dense && { flexGrow: 1, flexBasis: 300 }]}>
+          <Text
+            selectable
+            numberOfLines={dense ? 1 : undefined}
+            style={{
+              color: c.foreground,
+              fontSize: dense ? 14 : 16,
+              fontWeight: "600",
+              flexShrink: 1,
+              maxWidth: "100%",
+            }}
+          >
+            {s.displayName ?? s.name}
+          </Text>
+          {!dense && s.displayName && s.displayName !== s.name && label(s.name)}
+          {label(
+            (dense ? r.tools.length + " tools" : s.transport.toUpperCase()) +
+              " · " +
+              (local ? (scope ? "Project" : "Global") : "Inherited"),
+          )}
           <Text
             style={{
-              color: hidden(r) ? c.foregroundMuted : r.status === "Connected" ? c.statusSuccess : c.statusWarning,
+              color:
+                hidden(r) || r.disabled
+                  ? c.foregroundMuted
+                  : r.status === "Connected"
+                    ? c.statusSuccess
+                    : c.statusWarning,
             }}
           >
             {hidden(r) ? (override ? "Overridden" : "Hidden") : r.status}
           </Text>
         </View>
-        {label(s.target + " · " + s.auth + " · " + r.tools.length + " tools")}
+        {!dense && label(s.target + " · " + s.auth + " · " + r.tools.length + " tools")}
         {!r.trusted && (
           <>
             {label(JSON.stringify(s, null, 2))}
@@ -250,8 +378,8 @@ export function McpProxyScreen({ theme, layout, host, navigation }: PluginScreen
           <>
             <View style={{ ...line, justifyContent: "space-between" }}>
               <View style={line}>
-                {s.disabled ? (
-                  button("Enable", () => toggle({ ...s, disabled: false }), true)
+                {r.disabled ? (
+                  button("Enable", () => action("enable"), true)
                 ) : (
                   <>
                     {(s.auth === "oauth" ||
@@ -291,7 +419,7 @@ export function McpProxyScreen({ theme, layout, host, navigation }: PluginScreen
                             }}
                           >
                             {(["default", "paseo"] as const).map((browser) => {
-                              const unavailable = browser === "paseo" && (!navigation?.openBrowser || !workspace);
+                              const unavailable = browser === "paseo" && !canBrowse;
                               return (
                                 <Pressable
                                   key={browser}
@@ -316,7 +444,7 @@ export function McpProxyScreen({ theme, layout, host, navigation }: PluginScreen
                                 </Pressable>
                               );
                             })}
-                            {(!navigation?.openBrowser || !workspace) && label("Paseo requires a desktop workspace.")}
+                            {!canBrowse && label("Paseo requires the desktop app and a project on this daemon.")}
                           </View>
                         )}
                       </View>
@@ -367,7 +495,7 @@ export function McpProxyScreen({ theme, layout, host, navigation }: PluginScreen
               <View style={{ ...line, justifyContent: "flex-end" }}>
                 {confirm === r.id
                   ? button("Cancel", () => setConfirm(""))
-                  : !s.disabled && button("Disable", () => toggle({ ...s, disabled: true }))}
+                  : !r.disabled && button("Disable on this daemon", () => action("disable"))}
                 {button(
                   confirm === r.id ? "Confirm removal" : "Remove",
                   () => (confirm === r.id ? action("remove") : setConfirm(r.id)),
@@ -498,8 +626,58 @@ export function McpProxyScreen({ theme, layout, host, navigation }: PluginScreen
           alignSelf: "center",
         }}
       >
-        <View style={{ gap: 16 }}>
-          {!overview && !edit && button("Add MCP", () => editor(), true)}
+        <View style={{ gap: compact && tab === "servers" && !edit ? 8 : 16 }}>
+          {tab === "servers" && !edit && (
+            <View
+              style={{
+                alignSelf: "flex-end",
+                flexDirection: "row",
+                padding: 3,
+                borderWidth: 1,
+                borderColor: c.border,
+                borderRadius: 20,
+                backgroundColor: c.surface0,
+              }}
+            >
+              <View
+                pointerEvents="none"
+                style={{
+                  position: "absolute",
+                  top: 3,
+                  left: 3,
+                  width: 40,
+                  height: 30,
+                  borderRadius: 15,
+                  backgroundColor: c.accent,
+                  transform: [{ translateX: compact ? 40 : 0 }],
+                  ...(Platform.OS === "web" && {
+                    transitionProperty: "transform",
+                    transitionDuration: "160ms",
+                  }),
+                }}
+              />
+              {(["Normal", "Compact"] as const).map((mode) => {
+                const dense = mode === "Compact";
+                const selected = compact === dense;
+                return (
+                  <Pressable
+                    key={mode}
+                    accessibilityRole="button"
+                    accessibilityLabel={mode + " view"}
+                    accessibilityState={{ selected }}
+                    onPress={() => setCompact(dense)}
+                    style={{ width: 40, height: 30, alignItems: "center", justifyContent: "center" }}
+                  >
+                    <Icon
+                      icon={{ svg: dense ? compactViewIcon : normalViewIcon }}
+                      size={17}
+                      color={selected ? c.accentForeground : c.foregroundMuted}
+                    />
+                  </Pressable>
+                );
+              })}
+            </View>
+          )}
           {[error, query.error?.message, ...(data?.errors ?? [])].map((e, i) =>
             e ? (
               <Text key={i} style={{ color: c.statusDanger }}>
@@ -513,7 +691,10 @@ export function McpProxyScreen({ theme, layout, host, navigation }: PluginScreen
                 {label(
                   query.isPending
                     ? "Loading MCPs…"
-                    : rows.filter((r) => r.status === "Connected").length + " of " + rows.length + " MCPs connected",
+                    : rows.filter((r) => r.status === "Connected").length +
+                        " of " +
+                        rows.filter((r) => !r.disabled).length +
+                        " enabled MCPs connected",
                   true,
                 )}
               </View>
@@ -521,20 +702,40 @@ export function McpProxyScreen({ theme, layout, host, navigation }: PluginScreen
                 <ScrollView horizontal contentContainerStyle={{ flexGrow: 1 }}>
                   <View style={{ minWidth: 570, flex: 1 }}>
                     <View style={tableRow}>
-                      {["MCP", "Scope", "Status", "Tools"].map((heading, i) => (
-                        <Text
-                          key={heading}
-                          style={{ flex: i === 3 ? 1 : 3, color: c.foregroundMuted, fontWeight: "600", fontSize: 13 }}
-                        >
-                          {heading}
-                        </Text>
-                      ))}
+                      {columns.map((column) => {
+                        const active = sort.column === column;
+                        return (
+                          <Pressable
+                            key={column}
+                            accessibilityRole="button"
+                            accessibilityLabel={"Sort by " + column}
+                            accessibilityState={{ selected: active }}
+                            accessibilityValue={
+                              active ? { text: sort.descending ? "Descending" : "Ascending" } : undefined
+                            }
+                            hitSlop={5}
+                            style={{ flex: column === "Tools" ? 1 : 3 }}
+                            onPress={() =>
+                              setSort({ column, descending: active ? !sort.descending : column === "Tools" })
+                            }
+                          >
+                            <Text
+                              style={{ color: active ? c.accent : c.foregroundMuted, fontWeight: "600", fontSize: 13 }}
+                            >
+                              {column}
+                              {active ? (sort.descending ? " ↓" : " ↑") : " ↕"}
+                            </Text>
+                          </Pressable>
+                        );
+                      })}
                     </View>
-                    {rows.map((r) => (
+                    {[...rows].sort(compareRows).map((r) => (
                       <Pressable
                         key={r.id}
                         accessibilityRole="button"
-                        accessibilityLabel={"Manage " + r.server.name + " in " + (r.scope || "Global")}
+                        accessibilityLabel={
+                          "Manage " + (r.server.displayName ?? r.server.name) + " in " + (r.scope || "Global")
+                        }
                         onPress={() => {
                           reset();
                           setScope(r.scope);
@@ -543,7 +744,9 @@ export function McpProxyScreen({ theme, layout, host, navigation }: PluginScreen
                         style={{ ...tableRow, borderTopWidth: 1, borderTopColor: c.border }}
                       >
                         <View style={{ flex: 3, gap: 3 }}>
-                          <Text style={{ color: c.foreground, fontWeight: "600" }}>{r.server.name}</Text>
+                          <Text style={{ color: c.foreground, fontWeight: "600" }}>
+                            {r.server.displayName ?? r.server.name}
+                          </Text>
                           <Text style={{ color: c.foregroundMuted, fontSize: 12 }}>
                             {r.server.transport.toUpperCase()}
                           </Text>
@@ -604,9 +807,10 @@ export function McpProxyScreen({ theme, layout, host, navigation }: PluginScreen
           {tab === "servers" && edit && d && (
             <View style={card}>
               {label(edit.row?.id ? "Edit MCP" : "Add MCP", true)}
-              {edit.row
-                ? label(d.name)
-                : field("Name · letters, digits and hyphens", d.name, (name) => patch({ name }))}
+              {field("Display name", d.displayName ?? d.name, (displayName) =>
+                patch({ displayName, name: edit.row ? d.name : mcpId(displayName) }),
+              )}
+              {label("ID · " + (d.name || "Generated from the display name"))}
               <View style={line}>
                 {(["auto", "http", "sse", "stdio"] as const).map((transport) => (
                   <View key={transport}>
@@ -626,6 +830,31 @@ export function McpProxyScreen({ theme, layout, host, navigation }: PluginScreen
               {d.transport === "auto" && label("Try Streamable HTTP first, then legacy SSE at the same URL.")}
               {field(d.transport === "stdio" ? "Command" : "MCP URL", d.target, (target) => patch({ target }))}
               {d.transport === "stdio" && field("Arguments · JSON array", args, setArgs)}
+              <View style={{ gap: 6 }}>
+                <View style={{ ...line, justifyContent: "space-between" }}>
+                  {label("Agent instructions · optional")}
+                  {label((d.instructions?.length ?? 0) + " / " + instructionLimit)}
+                </View>
+                <TextInput
+                  accessibilityLabel="Agent instructions"
+                  multiline
+                  maxLength={instructionLimit}
+                  placeholder="Explain when agents should use this MCP."
+                  placeholderTextColor={c.foregroundMuted}
+                  value={d.instructions ?? ""}
+                  onChangeText={(value) => patch({ instructions: value || undefined })}
+                  style={{
+                    borderRadius: 8,
+                    borderWidth: 1,
+                    borderColor: c.border,
+                    color: c.foreground,
+                    padding: 10,
+                    minHeight: 84,
+                    textAlignVertical: "top",
+                  }}
+                />
+                {label("Shared with agents when a session opens. Keep secrets out of this field.")}
+              </View>
               {label("Authentication")}
               <View style={line}>
                 {d.transport !== "stdio" && button("Auto", () => patch({ auth: "auto" }), d.auth === "auto")}
@@ -684,6 +913,9 @@ export function McpProxyScreen({ theme, layout, host, navigation }: PluginScreen
             </View>
           )}
           {!edit && tab === "servers" && rows.map(serverCard)}
+          {!edit && tab === "servers" && (
+            <View style={{ marginTop: rows.length ? 16 : 0 }}>{button("Add MCP", () => editor(), true)}</View>
+          )}
           {tab === "activity" &&
             (data?.activity.length
               ? data.activity.map((a, i) => (
