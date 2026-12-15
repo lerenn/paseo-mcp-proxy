@@ -67,7 +67,7 @@ export default function contribute(server: PluginServerContext) {
   server.handle(read, async ({ scope, overview }, { paseo }) => {
     await discover(paseo);
     if (scope && !rt.projects.has(scope)) throw Error("Unknown project");
-    return { ...rt.reconcile(scope, overview), projectNames, unnamedKeys };
+    return { ...rt.reconcile(scope, overview), projectNames, unnamedKeys, callback: rt.callbacks.config()?.url };
   });
   server.handle(change, async ({ action, name, scope, id, server: d, key, clientSecret, callback }) => {
     if (scope && !rt.projects.has(scope)) throw Error("Unknown project");

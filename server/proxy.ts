@@ -4,12 +4,18 @@ import { z } from "zod";
 import { toolPrefix, toolName, type Row } from "../shared/contracts";
 import { EnvironmentError } from "./environment";
 import { Connection } from "./connection";
+import { Callbacks } from "./oauth";
 import { digest, Store } from "./store";
 
 export class ProxyRuntime {
   projects = new Set<string>();
   activity: string[] = [];
   connections = new Map<string, Connection>();
+  callbacks = new Callbacks(() => {
+    try {
+      return this.store.load("").oauthCallback;
+    } catch {}
+  });
   constructor(readonly store: Store) {
     this.projects = store.trustedProjects();
   }
@@ -62,6 +68,7 @@ export class ProxyRuntime {
                   fingerprint,
                   resolved.key,
                   resolved.clientSecret,
+                  this.callbacks,
                 );
                 this.connections.set(id, connection);
               }
