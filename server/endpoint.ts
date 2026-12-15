@@ -100,12 +100,20 @@ export class Endpoint {
       { name: "paseo-mcp-proxy", version: "1" },
       { capabilities: { tools: {} }, ...(instructions.length ? { instructions: instructions.join("\n\n") } : {}) },
     );
+    // Lets clients group tools by MCP without parsing names; mcp_search and mcp_call have no origin.
+    const origins = new Map(this.rt.available(this.rt.effective("")).map((m) => [m.name, m]));
     mcp.setRequestHandler(ListToolsRequestSchema, () => ({
-      tools: tools.map((t) => ({
-        name: t.name,
-        description: t.description,
-        inputSchema: z.toJSONSchema(t.input) as { type: "object" },
-      })),
+      tools: tools.map((t) => {
+        const origin = origins.get(t.name);
+        return {
+          name: t.name,
+          description: t.description,
+          inputSchema: z.toJSONSchema(t.input) as { type: "object" },
+          ...(origin
+            ? { _meta: { "paseo-mcp-proxy/server": origin.mcp, "paseo-mcp-proxy/tool": origin.tool.name } }
+            : {}),
+        };
+      }),
     }));
     mcp.setRequestHandler(CallToolRequestSchema, async ({ params }, extra) => {
       const tool = tools.find((t) => t.name === params.name);

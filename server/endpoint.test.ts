@@ -198,6 +198,7 @@ it("follows the global tool mode unless the endpoint sets its own", async () => 
   const c = await client(port, readFileSync(join(dir, "endpoint.key"), "utf8").trim());
   const names = async () => (await c.listTools()).tools.map((t) => t.name).sort();
   expect(await names()).toEqual(["mcp_call", "mcp_search"]);
+  expect((await c.listTools()).tools.every((t) => t._meta === undefined)).toBe(true);
   expect(
     await c.callTool({ name: "mcp_call", arguments: { name: "notes_echo", arguments: { word: "hi" } } }),
   ).toMatchObject({
@@ -208,6 +209,10 @@ it("follows the global tool mode unless the endpoint sets its own", async () => 
   store.write("", { servers, disabled: [], toolMode: "search", endpoint: { port, tools: "all" } });
   endpoint.sync();
   expect(await names()).toEqual(["docs_echo", "docs_erase", "notes_echo", "notes_erase"]);
+  expect((await c.listTools()).tools.find((t) => t.name === "notes_erase")?._meta).toEqual({
+    "paseo-mcp-proxy/server": "notes",
+    "paseo-mcp-proxy/tool": "erase",
+  });
   expect((await rt.session("", new Set())).tools.map((t) => t.name).sort()).toEqual(["mcp_call", "mcp_search"]);
 
   store.write("", { servers, disabled: [], endpoint: { port, tools: "search" } });
