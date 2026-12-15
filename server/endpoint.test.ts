@@ -8,6 +8,7 @@ import { StreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
 import { z } from "zod";
+import type { AgentToolContext } from "@getpaseo/plugin/server";
 import { Store } from "./store";
 import { ProxyRuntime } from "./proxy";
 import { Endpoint, url } from "./endpoint";
@@ -25,8 +26,9 @@ async function freePort() {
   await new Promise((resolve) => probe.close(resolve));
   return port;
 }
-async function fixture() {
+async function fixture(extra?: (mcp: McpServer) => void) {
   const mcp = new McpServer({ name: "fixture", version: "1" });
+  extra?.(mcp);
   mcp.registerTool("echo", { inputSchema: { word: z.string() } }, ({ word }) => ({
     content: [{ type: "text", text: word }],
   }));
@@ -152,9 +154,8 @@ it("serves global MCPs to local clients with a bearer key only when enabled", as
   const { tools } = await c.listTools();
   expect(tools.map((t) => t.name)).toEqual(["docs_echo"]);
   expect(tools[0].inputSchema.required).toEqual(["word"]);
-  expect(await c.callTool({ name: "docs_echo", arguments: { word: "hello" } })).toMatchObject({
-    isError: false,
-    content: [{ type: "text", text: expect.stringContaining("hello") }],
+  expect(await c.callTool({ name: "docs_echo", arguments: { word: "hello" } })).toEqual({
+    content: [{ type: "text", text: "hello" }],
   });
   expect(await c.callTool({ name: "docs_echo", arguments: {} })).toMatchObject({
     isError: true,
@@ -199,10 +200,8 @@ it("follows the global tool mode unless the endpoint sets its own", async () => 
   const names = async () => (await c.listTools()).tools.map((t) => t.name).sort();
   expect(await names()).toEqual(["mcp_call", "mcp_search"]);
   expect((await c.listTools()).tools.every((t) => t._meta === undefined)).toBe(true);
-  expect(
-    await c.callTool({ name: "mcp_call", arguments: { name: "notes_echo", arguments: { word: "hi" } } }),
-  ).toMatchObject({
-    isError: false,
+  expect(await c.callTool({ name: "mcp_call", arguments: { name: "notes_echo", arguments: { word: "hi" } } })).toEqual({
+    content: [{ type: "text", text: "hi" }],
   });
   expect(rt.activity[0]).toContain(" · Global · notes · echo succeeded via endpoint");
 
@@ -218,6 +217,54 @@ it("follows the global tool mode unless the endpoint sets its own", async () => 
   store.write("", { servers, disabled: [], endpoint: { port, tools: "search" } });
   expect(await names()).toEqual(["mcp_call", "mcp_search"]);
   expect((await rt.session("", new Set())).tools).toHaveLength(4);
+});
+
+it("passes upstream results through unchanged while agent tools keep text", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "endpoint-"));
+  const store = new Store(dir);
+  const rt = new ProxyRuntime(store);
+  const endpoint = new Endpoint(rt, join(dir, "endpoint.key"));
+  cleanup.push(
+    () => rmSync(dir, { recursive: true, force: true }),
+    () => rt.close(),
+    () => endpoint.close(),
+  );
+  const answer = {
+    content: [
+      { type: "text" as const, text: "Two pages found." },
+      { type: "text" as const, text: "second block" },
+    ],
+    structuredContent: { pages: ["intro", "setup"], total: 2 },
+  };
+  const target = await fixture((mcp) =>
+    mcp.registerTool(
+      "lookup",
+      { inputSchema: {}, outputSchema: { pages: z.array(z.string()), total: z.number() } },
+      () => answer,
+    ),
+  );
+  const port = await freePort();
+  store.write("", {
+    servers: [definition.parse({ name: "docs", transport: "http", target })],
+    disabled: [],
+    endpoint: { port },
+  });
+  rt.reconcile("", true);
+  endpoint.sync();
+  await until(() => up(port));
+  const c = await client(port, readFileSync(join(dir, "endpoint.key"), "utf8").trim());
+  await c.listTools();
+  expect(await c.callTool({ name: "docs_lookup", arguments: {} })).toEqual(answer);
+  expect(await c.callTool({ name: "docs_echo", arguments: { word: "hello" } })).toEqual({
+    content: [{ type: "text", text: "hello" }],
+  });
+
+  const tool = (await rt.session("", new Set())).tools.find((t) => t.name === "docs_lookup")!;
+  expect(await tool.execute({}, { signal: new AbortController().signal } as AgentToolContext)).toEqual({
+    text: JSON.stringify(answer.content),
+    structuredContent: answer.structuredContent,
+    isError: false,
+  });
 });
 
 it("retries a busy port on every sync, logs the streak once and comes up when it frees", async () => {

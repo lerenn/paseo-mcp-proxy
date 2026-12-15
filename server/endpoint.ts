@@ -121,6 +121,8 @@ export class Endpoint {
       const input = tool.input.safeParse(params.arguments ?? {});
       if (!input.success) return { isError: true, content: [{ type: "text", text: input.error.message }] };
       const result = await tool.execute(input.data, { signal: extra.signal } as AgentToolContext);
+      const upstream = this.rt.upstream.get(result);
+      if (upstream) return upstream;
       return {
         content: [{ type: "text", text: result.text ?? "" }],
         ...(result.structuredContent ? { structuredContent: result.structuredContent } : {}),
