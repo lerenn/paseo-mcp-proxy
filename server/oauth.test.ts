@@ -5,7 +5,7 @@ import { join } from "node:path";
 import { createServer } from "node:http";
 import { Store } from "./store";
 import { Login } from "./oauth";
-import { definition } from "../shared/contracts";
+import { definition, loopbackBinding } from "../shared/contracts";
 
 const cleanup: Array<() => unknown> = [];
 afterEach(async () => {
@@ -132,4 +132,58 @@ it("rejects parameters the sign-in flow owns and malformed scopes", () => {
   expect(parse({ scopes: ["docs:read docs:write"] })).toBe(false);
   expect(parse({ scopes: ['docs"read'] })).toBe(false);
   expect(parse({ scopes: ["docs:read"], authorizeParams: { team: "T000EXAMPLE", prompt: "consent" } })).toBe(true);
+});
+
+it("uses an exact loopback redirect URI verbatim and listens on its port and path", async () => {
+  const { origin, forms } = await provider();
+  const redirectUri = "http://127.0.0.1:" + (await freePort()) + "/oauth/callback";
+  const d = definition.parse({
+    name: "acme",
+    transport: "http",
+    target: origin,
+    auth: "oauth",
+    oauthClient: { id: "acme-client", redirectUri },
+  });
+  const l = login(d);
+  const url = new URL(await l.begin(origin, () => {}));
+  expect(url.searchParams.get("redirect_uri")).toBe(redirectUri);
+  const query = "?code=ok&state=" + url.searchParams.get("state");
+  expect((await fetch(redirectUri.replace("/oauth/callback", "/callback") + query)).status).toBe(400);
+  expect(await (await fetch(redirectUri + query)).text()).toContain("Connected");
+  expect(forms[0].get("redirect_uri")).toBe(redirectUri);
+});
+
+it("finishes an exact non-loopback redirect URI from a pasted callback", async () => {
+  const { origin, forms } = await provider();
+  const redirectUri = "https://dev-box.example.ts.net/oauth/callback";
+  const d = definition.parse({
+    name: "acme",
+    transport: "http",
+    target: origin,
+    auth: "oauth",
+    oauthClient: { id: "acme-client", redirectUri },
+  });
+  const l = login(d);
+  const url = new URL(await l.begin(origin, () => {}));
+  expect(url.searchParams.get("redirect_uri")).toBe(redirectUri);
+  const query = "?code=ok&state=" + url.searchParams.get("state");
+  await expect(l.finish("https://dev-box.example.ts.net/callback" + query)).rejects.toThrow("Invalid");
+  expect(await l.finish(redirectUri + query)).toBe(true);
+  expect(forms[0].get("redirect_uri")).toBe(redirectUri);
+});
+
+it("validates redirect URIs and finds where a loopback one binds", () => {
+  const base = { name: "acme", transport: "http", target: "https://mcp.example.com", auth: "oauth" };
+  const parse = (oauthClient: object) =>
+    definition.safeParse({ ...base, oauthClient: { id: "acme-client", ...oauthClient } }).success;
+  expect(parse({})).toBe(false);
+  expect(parse({ redirectUri: "http://user:pw@127.0.0.1:8090/cb" })).toBe(false);
+  expect(parse({ redirectUri: "ftp://127.0.0.1/cb" })).toBe(false);
+  expect(parse({ redirectUri: "http://127.0.0.1:8090/cb#x" })).toBe(false);
+  expect(parse({ redirectUri: "http://127.0.0.1:8090/oauth/callback" })).toBe(true);
+  expect(loopbackBinding("http://127.0.0.1:8090/oauth/callback")).toEqual({ host: "127.0.0.1", port: 8090 });
+  expect(loopbackBinding("http://localhost/cb")).toEqual({ host: "127.0.0.1", port: 80 });
+  expect(loopbackBinding("http://[::1]:8090/cb")).toEqual({ host: "::1", port: 8090 });
+  expect(loopbackBinding("https://127.0.0.1:8090/cb")).toBeUndefined();
+  expect(loopbackBinding("https://dev-box.example.ts.net/oauth/callback")).toBeUndefined();
 });

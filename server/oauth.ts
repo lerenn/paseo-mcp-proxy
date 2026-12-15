@@ -2,7 +2,7 @@ import { setTimeout, clearTimeout } from "node:timers";
 import { randomUUID } from "node:crypto";
 import { createServer } from "node:http";
 import { auth, type OAuthClientProvider } from "@modelcontextprotocol/sdk/client/auth.js";
-import { callbackUrl, type Definition } from "../shared/contracts";
+import { callbackUrl, loopbackBinding, type Definition } from "../shared/contracts";
 import type { Secret } from "./store";
 
 export class SignInRequired extends Error {}
@@ -20,7 +20,7 @@ export class Login implements OAuthClientProvider {
     private environmentSecret?: string,
   ) {}
   get redirectUrl() {
-    if (this.manual) return callbackUrl(this.manual.port);
+    if (this.manual) return this.manual.redirectUri ?? callbackUrl(this.manual.port ?? 0);
     return this.secret.redirect ?? "http://127.0.0.1/callback";
   }
   get clientMetadata() {
@@ -123,7 +123,9 @@ export class Login implements OAuthClientProvider {
     try {
       await new Promise<void>((resolve, reject) => {
         listener.once("error", reject);
-        listener.listen(this.manual?.port ?? 0, "127.0.0.1", resolve);
+        // Otherwise the browser can't reach the listener, and the user pastes the callback.
+        const bind = this.manual?.redirectUri ? loopbackBinding(this.manual.redirectUri) : undefined;
+        listener.listen(bind?.port ?? this.manual?.port ?? 0, bind?.host ?? "127.0.0.1", resolve);
       });
       const address = listener.address();
       if (!address || typeof address === "string") throw Error();

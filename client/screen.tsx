@@ -1042,7 +1042,7 @@ export function McpProxyScreen({ theme, layout, host, navigation }: PluginScreen
                         )}
                       {field("Callback port", port, setPort)}
                       {label("Register this redirect URL with your provider")}
-                      {label(callbackUrl(Number(port)), true)}
+                      {label(d.oauthClient?.redirectUri ?? callbackUrl(Number(port)), true)}
                     </>
                   )}
                   {label("Save, then choose a browser from Sign in.")}
