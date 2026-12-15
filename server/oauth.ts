@@ -30,7 +30,11 @@ export class Login implements OAuthClientProvider {
       grant_types: ["authorization_code", "refresh_token"],
       response_types: ["code"],
       token_endpoint_auth_method: "none",
+      ...(this.manual?.scopes?.length ? { scope: this.scope } : {}),
     };
+  }
+  private get scope() {
+    return this.manual?.scopes?.length ? this.manual.scopes.join(" ") : undefined;
   }
   state() {
     return this.nonce;
@@ -65,6 +69,7 @@ export class Login implements OAuthClientProvider {
   }
   redirectToAuthorization(url: URL) {
     if (!this.listener) throw new SignInRequired("Sign in required");
+    for (const [key, value] of Object.entries(this.manual?.authorizeParams ?? {})) url.searchParams.set(key, value);
     this.url = url.href;
   }
   close() {
@@ -102,7 +107,7 @@ export class Login implements OAuthClientProvider {
       this.close();
       let ok = false;
       try {
-        ok = (await auth(this, { serverUrl, authorizationCode })) === "AUTHORIZED";
+        ok = (await auth(this, { serverUrl, authorizationCode, scope: this.scope })) === "AUTHORIZED";
       } catch {}
       done(ok);
       return ok;
@@ -128,7 +133,8 @@ export class Login implements OAuthClientProvider {
         this.close();
         done(false);
       }, 300000);
-      await auth(this, { serverUrl });
+      // Configured scopes win over the scopes a server advertises.
+      await auth(this, { serverUrl, scope: this.scope });
       if (!this.url) throw Error();
       return this.url;
     } catch (error) {

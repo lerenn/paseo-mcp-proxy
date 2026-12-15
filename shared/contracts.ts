@@ -11,6 +11,10 @@ export function mcpId(displayName: string) {
     .replace(/^-|-$/g, "");
 }
 export const instructionLimit = 500;
+// Authorization parameters the sign-in flow owns.
+const ownedParam = (key: string) =>
+  ["client_id", "redirect_uri", "state", "response_type", "scope", "resource"].includes(key) ||
+  key.startsWith("code_challenge");
 export const callbackUrl = (port: number) => "http://localhost:" + port + "/callback";
 const variable = z.string().regex(/^[A-Za-z_][A-Za-z0-9_]*$/, "Enter an environment variable name, such as MCP_TOKEN.");
 export const reference = /\$\{([A-Za-z_][A-Za-z0-9_]*)\}/g;
@@ -30,6 +34,19 @@ export const definition = z
         id: z.string().trim().min(1, "Enter the OAuth client ID."),
         secretEnv: variable.optional(),
         port: z.number().int().min(1024).max(65535),
+        scopes: z
+          .array(z.string().regex(/^[\x21\x23-\x5b\x5d-\x7e]+$/, "Enter each scope without spaces or quotes."))
+          .optional(),
+        // Extra authorization query parameters, such as a workspace hint or a provider's own scope parameter.
+        authorizeParams: z
+          .record(
+            z
+              .string()
+              .regex(/^[A-Za-z0-9_.-]+$/, "Use letters, digits, dots, underscores or hyphens in parameter names.")
+              .refine((k) => !ownedParam(k), "Sign-in sets this parameter itself."),
+            z.string(),
+          )
+          .optional(),
       })
       .optional(),
     header: z
