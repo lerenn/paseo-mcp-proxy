@@ -225,7 +225,12 @@ export class Login implements OAuthClientProvider {
       if (error instanceof Error && error.message.includes("does not support dynamic client registration"))
         throw Error("This provider requires a registered app. Edit this MCP and select Browser OAuth → Manual client.");
       if (refused)
-        throw Error(refused + " only allows approved apps to sign in; this server can't be used through the proxy.");
+        throw Error(
+          refused +
+            " only allows approved apps to sign in. Without an app of your own registered with " +
+            refused +
+            " (Edit this MCP → Browser OAuth → Manual client), this server can't be used through the proxy.",
+        );
       throw Error("OAuth discovery or client registration failed");
     }
   }
