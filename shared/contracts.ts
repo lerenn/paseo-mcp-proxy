@@ -11,7 +11,18 @@ export function mcpId(displayName: string) {
     .replace(/^-|-$/g, "");
 }
 export const instructionLimit = 500;
+// Authorization parameters the sign-in flow owns.
+const ownedParam = (key: string) =>
+  ["client_id", "redirect_uri", "state", "response_type", "scope", "resource"].includes(key) ||
+  key.startsWith("code_challenge");
 export const callbackUrl = (port: number) => "http://localhost:" + port + "/callback";
+// Where a callback listener for this redirect URI must bind, or undefined when it can't serve it.
+export function loopbackBinding(redirectUri: string) {
+  const u = new URL(redirectUri);
+  const host = u.hostname === "localhost" ? "127.0.0.1" : u.hostname.replace(/^\[|\]$/g, "");
+  if (u.protocol !== "http:" || !["127.0.0.1", "::1"].includes(host)) return undefined;
+  return { host, port: Number(u.port || 80) };
+}
 const variable = z.string().regex(/^[A-Za-z_][A-Za-z0-9_]*$/, "Enter an environment variable name, such as MCP_TOKEN.");
 export const reference = /\$\{([A-Za-z_][A-Za-z0-9_]*)\}/g;
 export const definition = z
@@ -29,7 +40,25 @@ export const definition = z
       .strictObject({
         id: z.string().trim().min(1, "Enter the OAuth client ID."),
         secretEnv: variable.optional(),
-        port: z.number().int().min(1024).max(65535),
+        port: z.number().int().min(1024).max(65535).optional(),
+        // The exact redirect URI the app registered, sent verbatim. A loopback one sets where the listener binds.
+        redirectUri: z
+          .string()
+          .refine((s) => validUrl(s) && !s.includes("#"), "Enter an HTTP(S) redirect URI without credentials.")
+          .optional(),
+        scopes: z
+          .array(z.string().regex(/^[\x21\x23-\x5b\x5d-\x7e]+$/, "Enter each scope without spaces or quotes."))
+          .optional(),
+        // Extra authorization query parameters, such as a workspace hint or a provider's own scope parameter.
+        authorizeParams: z
+          .record(
+            z
+              .string()
+              .regex(/^[A-Za-z0-9_.-]+$/, "Use letters, digits, dots, underscores or hyphens in parameter names.")
+              .refine((k) => !ownedParam(k), "Sign-in sets this parameter itself."),
+            z.string(),
+          )
+          .optional(),
       })
       .optional(),
     header: z
@@ -43,6 +72,8 @@ export const definition = z
     if (d.keyEnv && d.auth !== "key")
       c.addIssue({ code: "custom", message: "API key variables require API key authentication." });
     if (d.env && d.transport !== "stdio") c.addIssue({ code: "custom", message: "Child environment requires stdio." });
+    if (d.oauthClient && d.oauthClient.port === undefined && !d.oauthClient.redirectUri)
+      c.addIssue({ code: "custom", message: "Enter a callback port or a redirect URI." });
     if (d.oauthClient && d.auth !== "oauth")
       c.addIssue({ code: "custom", message: "Manual clients require Browser OAuth." });
     if (
@@ -70,6 +101,17 @@ export const config = z
     disabled: z.array(name).default([]),
     // Global config only: gives agents tools to manage MCPs.
     agentTools: z.boolean().optional(),
+    // Global only: "search" gives agents mcp_search and mcp_call instead of every MCP tool.
+    toolMode: z.enum(["all", "search"]).optional(),
+    // Global only: serves the global MCPs to local clients over Streamable HTTP on 127.0.0.1.
+    endpoint: z
+      .strictObject({
+        port: z.number().int().min(1024).max(65535),
+        keyFile: z.string().trim().min(1).optional(),
+        // Defaults to toolMode; "all" suits clients that discover tools by name or schema.
+        tools: z.enum(["all", "search"]).optional(),
+      })
+      .optional(),
   })
   .refine((v) => new Set(v.servers.map((s) => s.name)).size === v.servers.length);
 const row = z.object({

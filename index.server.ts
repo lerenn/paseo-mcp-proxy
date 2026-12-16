@@ -7,11 +7,14 @@ import type { RpcInput } from "@getpaseo/plugin";
 import { read, change, attention, signInCard } from "./shared/contracts";
 import { Store, digest } from "./server/store";
 import { ProxyRuntime } from "./server/proxy";
+import { Endpoint } from "./server/endpoint";
 import { agentTools, type Capabilities } from "./server/tools";
 
 export default function contribute(server: PluginServerContext) {
-  const store = new Store(process.env.PASEO_HOME || join(homedir(), ".paseo"));
+  const home = process.env.PASEO_HOME || join(homedir(), ".paseo");
+  const store = new Store(home);
   const rt = new ProxyRuntime(store);
+  const endpoint = new Endpoint(rt, join(home, "plugin-data/lerenn/paseo-mcp-proxy/endpoint.key"));
   let last = 0;
   let unnamedKeys: Record<string, string> = {};
   let projectNames: Record<string, string> = {};
@@ -32,8 +35,12 @@ export default function contribute(server: PluginServerContext) {
     }
     last = Date.now();
   }
-  rt.reconcile("", true);
-  const timer = setInterval(() => rt.reconcile("", true), 3000);
+  const tick = () => {
+    rt.reconcile("", true);
+    endpoint.sync();
+  };
+  tick();
+  const timer = setInterval(tick, 3000);
   server.addHook("workspace.create.after", async (_event, { paseo }) => {
     last = 0;
     await discover(paseo);
@@ -117,14 +124,18 @@ export default function contribute(server: PluginServerContext) {
         const env = store.environment(scope);
         const approval = store.approval(scope, d, env);
         const binding = key || clientSecret !== undefined ? env.resolve(d).server : d;
+        if (prev) {
+          let resolved = prev;
+          try {
+            resolved = env.resolve(prev).server;
+          } catch {}
+          store.replace(scope, prev, d, resolved);
+        }
         config.servers = config.servers.filter((s) => s.name !== name).concat(d);
         store.write(scope, config);
         if (d.oauthClient && !d.oauthClient.secretEnv && clientSecret !== undefined)
           store.setClientSecret(scope, d, clientSecret, binding);
-        if (key && d.auth === "key" && !d.keyEnv) {
-          store.secret(scope, d, binding).key = key;
-          store.persist();
-        }
+        if (key && d.auth === "key" && !d.keyEnv) store.setApiKey(scope, d, key, binding);
         if (scope) store.trust(approval, scope);
         if (id) rt.remove(id);
       } else if (id && prev) {
@@ -158,6 +169,7 @@ export default function contribute(server: PluginServerContext) {
   server.handle(change, apply);
   return () => {
     clearInterval(timer);
+    endpoint.close();
     rt.close();
   };
 }
