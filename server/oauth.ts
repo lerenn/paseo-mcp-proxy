@@ -7,25 +7,46 @@ import type { Secret } from "./store";
 
 export class SignInRequired extends Error {}
 // One listener for every sign-in that uses the configured callback, routed by state. Open only while one is pending.
+// A manual client may register a redirect URI under the callback's path; that sub-path answers only while its
+// sign-in is pending.
 export class Callbacks {
-  private pending = new Map<string, (url: string) => Promise<boolean>>();
+  private pending = new Map<string, { path: string; redirect: string; finish: (url: string) => Promise<boolean> }>();
   private listener?: { key: string; server: ReturnType<typeof createServer>; ready: Promise<void> };
   constructor(readonly config: () => OAuthCallback | undefined) {}
-  async open(c: OAuthCallback, state: string, finish: (url: string) => Promise<boolean>) {
+  // Whether a redirect URI is the callback's address or a path under it.
+  static covers(c: OAuthCallback, redirect: string) {
+    const base = new URL(c.url);
+    const url = new URL(redirect);
+    const path = base.pathname.replace(/\/$/, "");
+    return (
+      url.origin === base.origin &&
+      !url.search &&
+      (url.pathname === base.pathname || url.pathname.startsWith(path + "/"))
+    );
+  }
+  // Where the listener sees a redirect URI, after a reverse proxy maps the callback's path to c.path.
+  private static local(c: OAuthCallback, redirect: string) {
+    const base = new URL(c.url).pathname;
+    const rest = new URL(redirect).pathname.slice(base.replace(/\/$/, "").length);
+    return ((c.path ?? base).replace(/\/$/, "") + rest).replace(/^$/, "/") || "/";
+  }
+  async open(c: OAuthCallback, state: string, finish: (url: string) => Promise<boolean>, redirect = c.url) {
     const key = JSON.stringify(c);
     if (this.listener && this.listener.key !== key) throw Error("OAuth callback settings changed. Retry sign-in.");
     if (!this.listener) {
       const server = createServer(async (req, res) => {
-        const url = new URL(c.url);
-        const request = new URL(req.url ?? "/", url);
+        const request = new URL(req.url ?? "/", c.url);
         res.setHeader("connection", "close");
-        // Answer only the callback path, so nothing else is exposed through the proxy.
-        if (request.pathname !== (c.path ?? url.pathname)) return void res.writeHead(404).end();
-        url.search = request.search;
-        const finish = this.pending.get(url.searchParams.get("state") ?? "");
+        // Answer only the callback path and the paths of pending sign-ins, so nothing else is exposed.
+        const paths = [...this.pending.values()].map((p) => p.path);
+        if (request.pathname !== Callbacks.local(c, c.url) && !paths.includes(request.pathname))
+          return void res.writeHead(404).end();
+        const pending = this.pending.get(request.searchParams.get("state") ?? "");
         try {
-          if (!finish) throw Error();
-          const ok = await finish(url.href);
+          if (!pending || pending.path !== request.pathname) throw Error();
+          const url = new URL(pending.redirect);
+          url.search = request.search;
+          const ok = await pending.finish(url.href);
           res.end(ok ? "Connected. Return to Paseo." : "Sign-in failed. Retry in Paseo.");
         } catch {
           res.writeHead(400).end("Invalid callback");
@@ -44,7 +65,7 @@ export class Callbacks {
       if (this.listener === listener) this.listener = undefined;
       throw error;
     }
-    this.pending.set(state, finish);
+    this.pending.set(state, { path: Callbacks.local(c, redirect), redirect, finish });
     return () => {
       this.pending.delete(state);
       if (this.pending.size || this.listener !== listener) return;
@@ -171,8 +192,10 @@ export class Login implements OAuthClientProvider {
       done(ok);
       return ok;
     };
-    // An exact redirect URI of a manual client wins over the shared callback.
-    this.external = this.manual?.redirectUri ? undefined : this.callbacks?.config();
+    // A manual client's exact redirect URI uses the shared callback only when it is that address or under it.
+    const shared = this.callbacks?.config();
+    const redirect = this.manual?.redirectUri;
+    this.external = shared && (!redirect || Callbacks.covers(shared, redirect)) ? shared : undefined;
     // Registration is the only JSON POST that auth() makes, so its status tells a refusal from other failures.
     let refused: string | undefined;
     const fetchFn: typeof fetch = async (input, init) => {
@@ -184,8 +207,8 @@ export class Login implements OAuthClientProvider {
     };
     try {
       if (this.external) {
-        this.release = await this.callbacks!.open(this.external, this.nonce, (url) => this.finish(url));
-        this.secret.redirect = this.external.url;
+        this.release = await this.callbacks!.open(this.external, this.nonce, (url) => this.finish(url), redirect);
+        this.secret.redirect = redirect ?? this.external.url;
       } else {
         const listener = createServer(async (req, res) => {
           try {
