@@ -149,6 +149,12 @@ export class Login implements OAuthClientProvider {
   get pending() {
     return this.release ? this.url : undefined;
   }
+  // Stops the sign-in in progress without completing it. False when none is.
+  cancel() {
+    const active = !!this.release;
+    this.close();
+    return active;
+  }
   close() {
     clearTimeout(this.timer);
     this.release?.();
@@ -159,7 +165,7 @@ export class Login implements OAuthClientProvider {
     if (!this.complete || !this.release) throw Error("This sign-in expired or was cancelled. Start a new sign-in.");
     return this.complete(callbackCode(value, this.redirectUrl, this.nonce));
   }
-  async begin(serverUrl: string, done: (success: boolean) => void) {
+  async begin(serverUrl: string, done: (success: boolean, expired?: boolean) => void) {
     this.close();
     this.nonce = randomUUID();
     this.url = undefined;
@@ -211,7 +217,7 @@ export class Login implements OAuthClientProvider {
       this.invalidateCredentials("all");
       this.timer = setTimeout(() => {
         this.close();
-        done(false);
+        done(false, true);
       }, 600000);
       // Configured scopes win over the scopes a server advertises.
       await auth(this, { serverUrl, fetchFn, scope: this.scope });

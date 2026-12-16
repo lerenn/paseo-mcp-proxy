@@ -133,6 +133,7 @@ const row = z.object({
   status: z.string(),
   tools: z.array(z.string()),
   signIn: z.string().optional(),
+  signInCancelled: z.boolean().optional(),
 });
 export type Row = z.infer<typeof row>;
 export const attention = defineRpc({
@@ -167,6 +168,7 @@ export const change = defineRpc({
       "disconnect",
       "login",
       "finishLogin",
+      "cancelLogin",
       "disable",
       "enable",
     ]),
@@ -178,7 +180,20 @@ export const change = defineRpc({
     clientSecret: z.string().trim().min(1).nullable().optional(),
     callback: z.string().optional(),
   }),
+  output: z.object({ url: z.string().optional(), cancelled: z.boolean().optional() }),
+});
+
+// For an attention consumer (one row per pending sign-in): a fresh sign-in link per press, or finish from a pasted
+// callback, and cancel when the row is removed. The input holds only the connection ID.
+export const signInLink = defineRpc({
+  name: "mcp-proxy.sign-in-link",
+  input: z.object({ id: z.string(), callback: z.string().optional() }),
   output: z.object({ url: z.string().optional() }),
+});
+export const cancelSignIn = defineRpc({
+  name: "mcp-proxy.cancel-sign-in",
+  input: z.object({ id: z.string() }),
+  output: z.object({ cancelled: z.boolean() }),
 });
 
 export const signInCard = {

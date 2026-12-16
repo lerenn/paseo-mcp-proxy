@@ -6,6 +6,7 @@ import { z } from "zod";
 import { definition, signInCard, type change, type Row } from "../shared/contracts";
 import { digest, type Store } from "./store";
 import type { ProxyRuntime } from "./proxy";
+import type { SignInAttention } from "./attention";
 
 export type Capabilities = {
   tools?: boolean;
@@ -15,9 +16,10 @@ type Agent = AgentToolContext["agent"];
 type Runtime = {
   rt: ProxyRuntime;
   store: Store;
-  apply: (input: RpcInput<typeof change>) => Promise<{ url?: string }>;
+  apply: (input: RpcInput<typeof change>) => Promise<{ url?: string; cancelled?: boolean }>;
   scopeOf: (agent: Agent, paseo: PaseoApi) => Promise<string | undefined>;
   card: (agentId: string, data: z.infer<typeof signInCard.schema>) => void;
+  signIns?: SignInAttention;
 };
 const mcp = z.string().describe("MCP ID, as returned by mcp_proxy_list");
 
@@ -75,7 +77,7 @@ function next(r?: Row) {
 }
 
 export function agentTools(runtime: Runtime, taken: Set<string>, capabilities?: Capabilities) {
-  const { rt, store, apply, scopeOf, card } = runtime;
+  const { rt, store, apply, scopeOf, card, signIns } = runtime;
   if (capabilities?.tools === false) return [];
   // An open session retains its tools after the owner revokes access.
   function authorized() {
@@ -97,7 +99,7 @@ export function agentTools(runtime: Runtime, taken: Set<string>, capabilities?: 
     if (scope === undefined) return { isError: true, text: "Cannot find this agent's workspace." };
     try {
       const { text, scope: where, name, done } = await work(scope);
-      rt.log(where, name, done + " by " + who(agent));
+      if (done) rt.log(where, name, done + " by " + who(agent));
       return { text };
     } catch (error) {
       return {
@@ -169,14 +171,26 @@ export function agentTools(runtime: Runtime, taken: Set<string>, capabilities?: 
       name: "mcp_proxy_change",
       title: "Connect, disconnect, enable, disable or remove an MCP",
       description:
-        "connect or disconnect an MCP, enable or disable it on this daemon, or remove a global MCP with its " +
-        "saved credentials.",
+        "connect or disconnect an MCP, enable or disable it on this daemon, remove a global MCP with its " +
+        "saved credentials, or cancel a sign-in that is waiting for the user.",
       input: z.object({
         name: mcp,
-        action: z.enum(["connect", "disconnect", "enable", "disable", "remove"]),
+        action: z.enum(["connect", "disconnect", "enable", "disable", "remove", "cancel"]),
       }),
       execute: ({ name, action }, { agent, paseo }) =>
         run(agent, paseo, action[0].toUpperCase() + action.slice(1), async (scope) => {
+          if (action === "cancel") {
+            const row = find(rt, scope, name);
+            const { cancelled } = await apply({ action: "cancelLogin", scope: row.scope, name, id: row.id });
+            return {
+              scope: row.scope,
+              name,
+              done: cancelled ? "Sign-in cancelled" : "",
+              text: cancelled
+                ? "Cancelled the sign-in to " + name + ". Status: Sign in required."
+                : "No sign-in to " + name + " is waiting. Nothing to cancel.",
+            };
+          }
           const row =
             action === "remove" ? rt.reconcile("").rows.find((r) => r.server.name === name) : find(rt, scope, name);
           if (!row) throw Error("No global MCP with ID " + name + ". Project MCPs are removed from the project file.");
@@ -217,6 +231,7 @@ export function agentTools(runtime: Runtime, taken: Set<string>, capabilities?: 
           if (!url) throw Error("No sign-in page");
           const title = row.server.displayName ?? name;
           card(agent.id, { scope: row.scope, name, title, url });
+          void signIns?.asked({ id: row.id, agentId: agent.id, title, paste: loopback(url) });
           return {
             scope: row.scope,
             name,

@@ -4,16 +4,25 @@ import { join, sep } from "node:path";
 import type { PluginServerContext } from "@getpaseo/plugin/server";
 import type { PaseoApi } from "@getpaseo/client";
 import type { RpcInput } from "@getpaseo/plugin";
-import { read, change, attention, signInCard } from "./shared/contracts";
+import { read, change, attention, signInCard, signInLink, cancelSignIn } from "./shared/contracts";
 import { Store, digest } from "./server/store";
 import { ProxyRuntime } from "./server/proxy";
 import { Endpoint } from "./server/endpoint";
-import { agentTools, type Capabilities } from "./server/tools";
+import { agentTools, loopback, type Capabilities } from "./server/tools";
+import { SignInAttention } from "./server/attention";
+import { invokePlugin } from "./server/daemon";
+import { pluginCaller, type CallPlugin } from "./server/call-plugin/index";
+import type { AttentionReporterOptions } from "./server/call-plugin/attention";
 
-export default function contribute(server: PluginServerContext) {
+// `deps` replaces the cross-plugin call and the resend timer in tests.
+export default function contribute(
+  server: PluginServerContext,
+  deps: { call?: CallPlugin; setTimer?: AttentionReporterOptions["setTimer"] } = {},
+) {
   const home = process.env.PASEO_HOME || join(homedir(), ".paseo");
   const store = new Store(home);
   const rt = new ProxyRuntime(store);
+  const signIns = new SignInAttention(rt, deps.call ?? pluginCaller(invokePlugin(home)), deps.setTimer);
   const endpoint = new Endpoint(rt, join(home, "plugin-data/lerenn/paseo-mcp-proxy/endpoint.key"));
   let last = 0;
   let unnamedKeys: Record<string, string> = {};
@@ -37,6 +46,7 @@ export default function contribute(server: PluginServerContext) {
   }
   const tick = () => {
     rt.reconcile("", true);
+    void signIns.sync();
     endpoint.sync();
   };
   tick();
@@ -84,7 +94,9 @@ export default function contribute(server: PluginServerContext) {
     const taken = new Set(request.tools.map((t) => t.name));
     // Older hosts send no capabilities and always deliver attached tools.
     const capabilities = (request as { capabilities?: Capabilities }).capabilities;
-    const managed = agentsManage(request) ? agentTools({ rt, store, apply, scopeOf, card }, taken, capabilities) : [];
+    const managed = agentsManage(request)
+      ? agentTools({ rt, store, apply, scopeOf, card, signIns }, taken, capabilities)
+      : [];
     const { tools, instructions } = await rt.session(scope, taken);
     return {
       ...request,
@@ -151,6 +163,11 @@ export default function contribute(server: PluginServerContext) {
           rt.remove(id);
           if (action === "disconnect") rt.log(scope, name, "Disconnected");
         }
+        if (action === "cancelLogin") {
+          const cancelled = !!rt.connections.get(id)?.cancelSignIn();
+          void signIns.forget(id);
+          return { cancelled };
+        }
         if (action === "login" || action === "finishLogin") {
           const c = rt.connections.get(id);
           if (!c || (prev.auth !== "oauth" && prev.auth !== "auto")) throw Error("Enable and trust the server first");
@@ -166,7 +183,31 @@ export default function contribute(server: PluginServerContext) {
     return {};
   }
   server.handle(change, apply);
+  // The attention row's button: a fresh link per press, or finish from the pasted callback address.
+  server.handle(signInLink, async ({ id, callback }) => {
+    const c = rt.connections.get(id);
+    if (!c) throw Error("This MCP changed or was removed. Ask an agent to start the sign-in again.");
+    const name = c.d.name;
+    if (callback?.trim()) {
+      await c.finishSignIn(callback.trim());
+      rt.log(c.scope, name, "Signed in");
+      void signIns.sync();
+      return {};
+    }
+    const url = await c.signIn().finally(() => void signIns.sync());
+    rt.log(c.scope, name, "Sign-in started");
+    await signIns.relinked(id, loopback(url));
+    return { url };
+  });
+  server.handle(cancelSignIn, async ({ id }) => {
+    const c = rt.connections.get(id);
+    const cancelled = !!c?.cancelSignIn();
+    if (c && cancelled) rt.log(c.scope, c.d.name, "Sign-in cancelled");
+    await signIns.forget(id);
+    return { cancelled };
+  });
   return () => {
+    signIns.stop();
     clearInterval(timer);
     endpoint.close();
     rt.close();
