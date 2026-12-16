@@ -51,9 +51,22 @@ Review each discovered project definition in **MCPs** before trusting it. Approv
 - `auto` is the default for new remote MCPs in the UI. It tries anonymous access or reuses saved OAuth tokens for this definition. After a 401 or 403, choose Sign in or Enter API key according to the challenge. An API key switches the definition to explicit key authentication.
 - `none` is the default.
 - `key` uses a write-only UI value. The default HTTP header is `Authorization` with a Bearer prefix. Other headers receive the raw value. For stdio, `header` names the environment variable.
-- `oauth` uses browser authorization with PKCE and defaults to dynamic client registration. Choose **Sign in** and select the default browser or the Paseo desktop browser. Paseo opens the browser on the selected daemon’s workspace so supported desktop clients route traffic through that daemon. If it has no visible workspace, sign-in opens the selected project or the first registered project for Global. If the browser cannot reach the temporary loopback callback, paste the complete redirect URL into **Callback URL** and choose **Finish sign-in** within five minutes. Keep that URL private. The SDK refreshes tokens on authentication challenges when a refresh token is available. Sign in again if authorization is revoked.
+- `oauth` uses browser authorization with PKCE and defaults to dynamic client registration. Choose **Sign in** and select the default browser or the Paseo desktop browser. Paseo opens the browser on the selected daemon’s workspace so supported desktop clients route traffic through that daemon. If it has no visible workspace, sign-in opens the selected project or the first registered project for Global. If the browser cannot reach the temporary loopback callback, paste the complete redirect URL into **Callback URL** and choose **Finish sign-in** within five minutes. Keep that URL private. The SDK refreshes tokens on authentication challenges when a refresh token is available. Sign in again if authorization is revoked. If the provider refuses registration with 401 or 403, sign-in says that it only allows approved apps; use a manual client if you have an app registered with it.
 
-For a pre-registered app, choose **Browser OAuth → Manual client**. Register the displayed callback (default `http://localhost:43127/callback`) and enable PKCE with S256. Enter the client ID and, only for confidential clients, the client secret. Save and sign in. Use a different registered port for simultaneous sign-ins. The definition contains `oauthClient` with `id` and `port`. The secret stays in private daemon storage. Enter it separately on each daemon and after changing the endpoint, ID or port. Leaving it blank preserves an existing secret for the same configuration. Clearing or replacing it requires a new sign-in.
+For a pre-registered app, choose **Browser OAuth → Manual client**. Register the displayed callback (default `http://localhost:43127/callback`) and enable PKCE with S256. Enter the client ID and, only for confidential clients, the client secret. Save and sign in. Use a different registered port for simultaneous sign-ins. The definition contains `oauthClient` with `id` and `port`. The secret stays in private daemon storage. Enter it separately on each daemon and after changing the MCP ID, endpoint or client ID. Other edits, such as the port, keep it but need a new sign-in. Leaving it blank preserves an existing secret for the same client and endpoint. Clearing or replacing it requires a new sign-in.
+
+A manual client can also set, in config.json, `scopes` (sent as `scope` on the authorization request, in place of the scopes the server advertises) and `authorizeParams` (extra authorization query parameters, for providers that want a workspace hint or user scopes under their own parameter name). Sign-in sets `client_id`, `redirect_uri`, `state`, `response_type`, `scope`, `resource` and `code_challenge*` itself, so `authorizeParams` can't. Changing either requires a new sign-in. The screen keeps both when you edit the MCP.
+
+If the app registered a different redirect URI, set `redirectUri` to it instead of `port`. It is sent verbatim. A plain `http` loopback URI (`127.0.0.1`, `localhost` or `[::1]`) also sets the host, port and path the callback listener uses, for example `"redirectUri": "http://127.0.0.1:8090/oauth/callback"`. For any other URI, or when the browser can't reach the daemon, paste the complete redirect URL into **Callback URL** as usual; it must match this URI.
+
+```json
+"oauthClient": {
+  "id": "acme-client",
+  "port": 43127,
+  "scopes": ["docs:read", "docs:write"],
+  "authorizeParams": { "team": "T000EXAMPLE", "user_scope": "docs:read,search:read" }
+}
+```
 
 Keys, OAuth data and approvals are stored in `$PASEO_HOME/plugin-data/lerenn/paseo-mcp-proxy/private.json` with mode 0600. This file is unencrypted. The proxy refuses to read it, or a .env file, through a symlink, when it belongs to another user, or when other users can read or change it. Keep secrets out of configuration URLs and arguments. Use HTTPS for remote servers.
 
@@ -65,7 +78,28 @@ Paseo attaches tools when opening an interactive session. Discovery gets up to t
 
 Tools use names like `docs_search`. Names outside Paseo's allowed format are normalized with a hash suffix. Existing session tool names take priority. Unsupported JSON schemas fall back to an object input validated by the upstream server.
 
+### Search mode
+
+Large MCPs can add hundreds of tool schemas to every session. Set `"toolMode": "search"` in the global config.json to attach two tools instead:
+
+- `mcp_search` takes keywords and returns up to 10 matching tools, best match first, with their name, MCP, description and input schema. Keywords match tool names, MCP IDs and descriptions. Its description carries each MCP's agent instructions, so no separate guidance is added.
+- `mcp_call` takes a tool `name` from `mcp_search` and its `arguments`, with the same rechecks and activity logging as a direct tool.
+
+Both resolve tools when called, so an MCP connected or signed in after the session opened works without reopening it. The default `"all"` attaches every tool as before. Project configuration files ignore `toolMode`.
+
 Run `npm run typecheck` and `npm test` locally. Tests use loopback servers and a child process.
+
+## Agent tools
+
+Set `"agentTools": true` in the global config.json to let agents manage MCPs from chat. It is off by default. Each new interactive session then gets five tools:
+
+- `mcp_proxy_list` lists the MCPs this workspace uses, with scope, status, tool count and definition.
+- `mcp_proxy_save` adds a global MCP or replaces the one with the same ID. It takes the same definition as config.json, plus an optional `key` or `clientSecret`.
+- `mcp_proxy_change` connects, disconnects, enables, disables or removes an MCP.
+- `mcp_proxy_sign_in` starts a browser sign-in and, when the turn ends, puts a card in the agent's chat. The card has a button that opens the sign-in page, and shows **Connected** with the tool count when sign-in completes. If the link expires, **New link** starts again.
+- `mcp_proxy_finish_sign_in` finishes a sign-in with the callback URL from the browser, when the browser cannot reach the daemon.
+
+Agents change MCPs through the same checks as the MCP Proxy screen, and each change appears in **Activity** with the agent's name. Agents can add local commands to the global config, which run with daemon privileges, so enable this only for agents you trust with the daemon. Agents cannot trust project definitions. Background agents and providers without attached tools get no agent tools.
 
 ## Environment variables
 

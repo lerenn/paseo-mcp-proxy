@@ -91,6 +91,9 @@ export class Connection {
     this.drop();
     this.login.close();
   }
+  get signInUrl() {
+    return this.login.pending;
+  }
   async finishSignIn(value: string) {
     if (!(await this.login.finish(value))) throw Error("Sign-in failed. Please retry.");
   }

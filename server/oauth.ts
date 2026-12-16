@@ -2,7 +2,7 @@ import { setTimeout, clearTimeout } from "node:timers";
 import { randomUUID } from "node:crypto";
 import { createServer } from "node:http";
 import { auth, type OAuthClientProvider } from "@modelcontextprotocol/sdk/client/auth.js";
-import { callbackUrl, type Definition } from "../shared/contracts";
+import { callbackUrl, loopbackBinding, type Definition } from "../shared/contracts";
 import type { Secret } from "./store";
 
 export class SignInRequired extends Error {}
@@ -20,7 +20,7 @@ export class Login implements OAuthClientProvider {
     private environmentSecret?: string,
   ) {}
   get redirectUrl() {
-    if (this.manual) return callbackUrl(this.manual.port);
+    if (this.manual) return this.manual.redirectUri ?? callbackUrl(this.manual.port ?? 0);
     return this.secret.redirect ?? "http://127.0.0.1/callback";
   }
   get clientMetadata() {
@@ -30,7 +30,11 @@ export class Login implements OAuthClientProvider {
       grant_types: ["authorization_code", "refresh_token"],
       response_types: ["code"],
       token_endpoint_auth_method: "none",
+      ...(this.manual?.scopes?.length ? { scope: this.scope } : {}),
     };
+  }
+  private get scope() {
+    return this.manual?.scopes?.length ? this.manual.scopes.join(" ") : undefined;
   }
   state() {
     return this.nonce;
@@ -65,7 +69,12 @@ export class Login implements OAuthClientProvider {
   }
   redirectToAuthorization(url: URL) {
     if (!this.listener) throw new SignInRequired("Sign in required");
+    for (const [key, value] of Object.entries(this.manual?.authorizeParams ?? {})) url.searchParams.set(key, value);
     this.url = url.href;
+  }
+  // The consent page of the sign-in in progress.
+  get pending() {
+    return this.listener ? this.url : undefined;
   }
   close() {
     clearTimeout(this.timer);
@@ -102,7 +111,7 @@ export class Login implements OAuthClientProvider {
       this.close();
       let ok = false;
       try {
-        ok = (await auth(this, { serverUrl, authorizationCode })) === "AUTHORIZED";
+        ok = (await auth(this, { serverUrl, authorizationCode, scope: this.scope })) === "AUTHORIZED";
       } catch {}
       done(ok);
       return ok;
@@ -115,10 +124,21 @@ export class Login implements OAuthClientProvider {
         res.writeHead(400).end("Invalid callback");
       }
     }));
+    // Registration is the only JSON POST that auth() makes, so its status tells a refusal from other failures.
+    let refused: string | undefined;
+    const fetchFn: typeof fetch = async (input, init) => {
+      const response = await fetch(input, init);
+      const json = new Headers(init?.headers).get("content-type")?.startsWith("application/json");
+      if (init?.method === "POST" && json && (response.status === 401 || response.status === 403))
+        refused = new URL(input instanceof Request ? input.url : input).hostname;
+      return response;
+    };
     try {
       await new Promise<void>((resolve, reject) => {
         listener.once("error", reject);
-        listener.listen(this.manual?.port ?? 0, "127.0.0.1", resolve);
+        // Otherwise the browser can't reach the listener, and the user pastes the callback.
+        const bind = this.manual?.redirectUri ? loopbackBinding(this.manual.redirectUri) : undefined;
+        listener.listen(bind?.port ?? (this.manual?.redirectUri ? 0 : this.manual?.port ?? 0), bind?.host ?? "127.0.0.1", resolve);
       });
       const address = listener.address();
       if (!address || typeof address === "string") throw Error();
@@ -128,7 +148,8 @@ export class Login implements OAuthClientProvider {
         this.close();
         done(false);
       }, 300000);
-      await auth(this, { serverUrl });
+      // Configured scopes win over the scopes a server advertises.
+      await auth(this, { serverUrl, fetchFn, scope: this.scope });
       if (!this.url) throw Error();
       return this.url;
     } catch (error) {
@@ -137,6 +158,13 @@ export class Login implements OAuthClientProvider {
         throw Error("OAuth callback port in use. Finish the other sign-in or choose another registered port.");
       if (error instanceof Error && error.message.includes("does not support dynamic client registration"))
         throw Error("This provider requires a registered app. Edit this MCP and select Browser OAuth → Manual client.");
+      if (refused)
+        throw Error(
+          refused +
+            " only allows approved apps to sign in. Without an app of your own registered with " +
+            refused +
+            " (Edit this MCP → Browser OAuth → Manual client), this server can't be used through the proxy.",
+        );
       throw Error("OAuth discovery or client registration failed");
     }
   }
