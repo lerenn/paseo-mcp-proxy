@@ -387,8 +387,8 @@ describe("pending sign-ins for an attention consumer", () => {
         {
           key: "sign-in:acme-docs",
           agentId: "agent-one",
-          title: "Sign in to Acme Docs",
-          detail: "Agents get its tools once you sign in.",
+          // Beside a field the row is the MCP's name; the button and the placeholder say what to do.
+          title: "Acme Docs",
           severity: "warning",
           action: {
             label: "Sign in",
@@ -401,7 +401,7 @@ describe("pending sign-ins for an attention consumer", () => {
             field: {
               name: "callback",
               label: "Paste the address the browser shows",
-              placeholder: "Paste the address from the sign-in page",
+              placeholder: "Paste the code",
               secret: true,
               submitLabel: "Finish",
             },
@@ -495,13 +495,15 @@ describe("pending sign-ins for an attention consumer", () => {
     });
     const rid = (await refused.status()).id;
     await fetch(finish((await refused.status()).signIn!));
-    await expect
-      .poll(() => refused.inbox.last()?.[0]?.detail, { timeout: 5000 })
-      .toBe("Sign-in failed: the provider did not accept it. Press Sign in to try again.");
+    await expect.poll(() => refused.inbox.last()?.[0]?.title, { timeout: 5000 }).toBe("Sign-in to Acme Docs failed");
     expect(refused.inbox.last()?.[0]?.action?.rpc).toBe("mcp-proxy.sign-in-link");
+    // No sign-in waits after a failure, so the row offers Sign in without the paste field.
+    expect(refused.inbox.last()?.[0]).toMatchObject({ detail: "Press Sign in to try again." });
+    expect(refused.inbox.last()?.[0]?.action?.field).toBeUndefined();
     // Retry: a fresh link clears the failure.
     await refused.rpc(signInLink, { id: rid });
-    await expect.poll(() => refused.inbox.last()?.[0]?.detail).toBe("Agents get its tools once you sign in.");
+    await expect.poll(() => refused.inbox.last()?.[0]?.title).toBe("Acme Docs");
+    expect(refused.inbox.last()?.[0]?.action?.field?.placeholder).toBe("Paste the code");
   }, 15_000);
 
   it("never sends a token, code, state, verifier or link", async () => {
