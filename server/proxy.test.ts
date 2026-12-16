@@ -223,6 +223,8 @@ it.each(["browser", "manual", "registered", "public", "environment"])(
     );
     cleanup.push(() => login.close());
     const url = new URL(await login.begin(origin, () => {}));
+    // A sign-in waits as long as providers keep an authorization code: up to ten minutes (RFC 6749 4.1.2).
+    expect((login as unknown as { timer: { _idleTimeout: number } }).timer._idleTimeout).toBe(600000);
     if (fixed) {
       expect(url.searchParams.get("client_id")).toBe("fixed");
       expect(url.searchParams.get("redirect_uri")).toBe("http://localhost:" + d.oauthClient!.port + "/callback");
@@ -232,11 +234,13 @@ it.each(["browser", "manual", "registered", "public", "environment"])(
     expect((await fetch(callback + "wrong")).status).toBe(400);
     const valid = callback + url.searchParams.get("state");
     if (mode === "manual") {
-      await expect(login.finish(callback + "wrong")).rejects.toThrow("Invalid");
-      await expect(login.finish(valid.replace("127.0.0.1", "example.org"))).rejects.toThrow("Invalid");
+      await expect(login.finish(callback + "wrong")).rejects.toThrow("another sign-in");
+      await expect(login.finish(valid.replace("127.0.0.1", "example.org"))).rejects.toThrow(
+        "isn't this sign-in's callback",
+      );
       expect(await login.finish(valid)).toBe(true);
     } else expect(await (await fetch(valid)).text()).toContain("Connected");
-    await expect(login.finish(valid)).rejects.toThrow("Invalid");
+    await expect(login.finish(valid)).rejects.toThrow("expired or was cancelled");
     expect(login.tokens()?.refresh_token).toBe("refresh");
     expect(challenge).toBe(url.searchParams.get("code_challenge"));
     expect(await auth(login, { serverUrl: origin })).toBe("AUTHORIZED");
@@ -335,7 +339,7 @@ it("routes concurrent sign-ins through a configured external callback", async ()
   await expect(fetch("http://127.0.0.1:" + port + "/")).rejects.toThrow();
   await expect(
     connections[0].finishSignIn(external + "?code=ok&state=" + urls[0].searchParams.get("state")),
-  ).rejects.toThrow("Invalid");
+  ).rejects.toThrow("expired");
 });
 it("generates valid and distinct Paseo names", () => {
   expect(toolName("linear", "list_issues")).toBe("linear_list_issues");

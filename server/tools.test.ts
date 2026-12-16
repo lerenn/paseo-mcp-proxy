@@ -199,7 +199,10 @@ it("finishes a sign-in from a pasted callback and rejects a wrong one", async ()
   const url = new URL((cards[0] as { item: { data: { url: string } } }).item.data.url);
   const callback = url.searchParams.get("redirect_uri") + "?code=ok&state=";
   const wrong = await call(tools, "mcp_proxy_finish_sign_in", { name: "acme-docs", callback: callback + "wrong" });
-  expect(wrong).toEqual({ isError: true, text: "Sign-in failed: Invalid or expired callback URL" });
+  expect(wrong).toEqual({
+    isError: true,
+    text: "Sign-in failed: That callback belongs to another sign-in. Use the address from the latest sign-in.",
+  });
   const done = await call(tools, "mcp_proxy_finish_sign_in", {
     name: "acme-docs",
     callback: callback + url.searchParams.get("state"),
