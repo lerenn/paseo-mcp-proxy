@@ -550,11 +550,9 @@ export function McpProxyScreen({ theme, layout, host, navigation }: PluginScreen
                 {label(
                   "If the browser cannot reach the daemon, paste the full callback URL from its address bar here within five minutes.",
                 )}
-                {field(
-                  "Callback URL",
-                  callback.id === r.id ? callback.value : "",
-                  (value) => setCallback({ id: r.id, value }),
-                  true,
+                {/* Unmasked so a wrong paste can be seen: the code is single use and useless without this sign-in's PKCE verifier. */}
+                {field("Callback URL", callback.id === r.id ? callback.value : "", (value) =>
+                  setCallback({ id: r.id, value }),
                 )}
                 {button("Finish sign-in", () =>
                   mutation.mutate({
