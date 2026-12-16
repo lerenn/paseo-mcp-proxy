@@ -401,7 +401,7 @@ describe("pending sign-ins for an attention consumer", () => {
             field: {
               name: "callback",
               label: "Paste the address the browser shows",
-              placeholder: "Paste the code",
+              placeholder: "Paste the address",
               secret: true,
               submitLabel: "Finish",
             },
@@ -503,7 +503,7 @@ describe("pending sign-ins for an attention consumer", () => {
     // Retry: a fresh link clears the failure.
     await refused.rpc(signInLink, { id: rid });
     await expect.poll(() => refused.inbox.last()?.[0]?.title).toBe("Acme Docs");
-    expect(refused.inbox.last()?.[0]?.action?.field?.placeholder).toBe("Paste the code");
+    expect(refused.inbox.last()?.[0]?.action?.field?.placeholder).toBe("Paste the address");
   }, 15_000);
 
   it("never sends a token, code, state, verifier or link", async () => {
