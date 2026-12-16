@@ -42,7 +42,9 @@ function signIn(origin: string) {
   cleanup.push(() => login.close());
   return login.begin(origin, () => {});
 }
-const approved = "127.0.0.1 only allows approved apps to sign in; this server can't be used through the proxy.";
+const approved =
+  "127.0.0.1 only allows approved apps to sign in. Without an app of your own registered with 127.0.0.1 " +
+  "(Edit this MCP → Browser OAuth → Manual client), this server can't be used through the proxy.";
 
 it.each([
   [403, "Forbidden"],
