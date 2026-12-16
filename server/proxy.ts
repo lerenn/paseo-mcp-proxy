@@ -60,8 +60,8 @@ export class ProxyRuntime {
                   () => this.store.persist(),
                   (msg) => this.log(root, server.name, msg),
                   fingerprint,
-                  resolved.key,
-                  resolved.clientSecret,
+                  resolved.key ?? this.store.apiKey(root, server, resolved.server),
+                  resolved.clientSecret ?? this.store.clientSecret(root, server, resolved.server),
                 );
                 this.connections.set(id, connection);
               }
