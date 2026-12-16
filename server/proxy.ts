@@ -93,6 +93,7 @@ export class ProxyRuntime {
                     ? "Disconnected"
                     : (connection?.status ?? "Connecting")),
             tools: connection?.tools.map((t) => t.name) ?? [],
+            signIn: connection?.signInUrl,
           });
         }
       } catch {
