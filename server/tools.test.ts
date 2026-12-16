@@ -379,7 +379,7 @@ describe("pending sign-ins for an attention consumer", () => {
       ttlMs: 900_000,
       items: [
         {
-          key: "sign-in:acme-docs",
+          key: "sign-in:" + id,
           agentId: "agent-one",
           // Beside a field the row is the MCP's name; the button and the placeholder say what to do.
           title: "Acme Docs",
