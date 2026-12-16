@@ -173,6 +173,15 @@ export class Login implements OAuthClientProvider {
     };
     // An exact redirect URI of a manual client wins over the shared callback.
     this.external = this.manual?.redirectUri ? undefined : this.callbacks?.config();
+    // Registration is the only JSON POST that auth() makes, so its status tells a refusal from other failures.
+    let refused: string | undefined;
+    const fetchFn: typeof fetch = async (input, init) => {
+      const response = await fetch(input, init);
+      const json = new Headers(init?.headers).get("content-type")?.startsWith("application/json");
+      if (init?.method === "POST" && json && (response.status === 401 || response.status === 403))
+        refused = new URL(input instanceof Request ? input.url : input).hostname;
+      return response;
+    };
     try {
       if (this.external) {
         this.release = await this.callbacks!.open(this.external, this.nonce, (url) => this.finish(url));
@@ -203,7 +212,7 @@ export class Login implements OAuthClientProvider {
         done(false);
       }, 300000);
       // Configured scopes win over the scopes a server advertises.
-      await auth(this, { serverUrl, scope: this.scope });
+      await auth(this, { serverUrl, scope: this.scope, fetchFn });
       if (!this.url) throw Error();
       return this.url;
     } catch (error) {
@@ -215,6 +224,8 @@ export class Login implements OAuthClientProvider {
       if (error instanceof Error && error.message.startsWith("OAuth callback")) throw error;
       if (error instanceof Error && error.message.includes("does not support dynamic client registration"))
         throw Error("This provider requires a registered app. Edit this MCP and select Browser OAuth → Manual client.");
+      if (refused)
+        throw Error(refused + " only allows approved apps to sign in; this server can't be used through the proxy.");
       throw Error("OAuth discovery or client registration failed");
     }
   }
