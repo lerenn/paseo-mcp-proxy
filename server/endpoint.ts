@@ -118,7 +118,7 @@ export class Endpoint {
       { capabilities: { tools: {} }, ...(instructions.length ? { instructions: instructions.join("\n\n") } : {}) },
     );
     // Lets clients group tools by MCP without parsing names; mcp_search and mcp_call have no origin.
-    const origins = new Map(this.rt.available(this.rt.effective("")).map((m) => [m.name, m]));
+    const origins = new Map(this.rt.available("").map((m) => [m.name, m]));
     mcp.setRequestHandler(ListToolsRequestSchema, () => ({
       tools: tools.map((t) => {
         const origin = origins.get(t.name);
