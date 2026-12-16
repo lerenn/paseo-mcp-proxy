@@ -33,6 +33,7 @@
   ]
 }</code></pre>
 <p>Add <code>"toolMode": "search"</code> to the global file to give sessions two tools, <code>mcp_search</code> and <code>mcp_call</code>, instead of every MCP tool. MCPs connected later work without reopening the session. The default is <code>"all"</code>.</p>
+<p>Add <code>"endpoint": { "port": 43200 }</code> to the global file to serve the global MCPs to other local MCP clients at <code>http://127.0.0.1:43200/mcp</code>. Clients send <code>Authorization: Bearer</code> with the key the proxy writes to <code>plugin-data/lerenn/paseo-mcp-proxy/endpoint.key</code> (mode 0600) under the daemon home, or to <code>keyFile</code> when set. <code>tools</code> (<code>"all"</code> or <code>"search"</code>) overrides <code>toolMode</code> for the endpoint. Off by default.</p>
 <h2>Project overrides</h2>
 <p>Use <code>.paseo/plugins/mcp-proxy/config.json</code> at the project root. Atlas inherits <code>docs</code>, points <code>issues</code> at a read-only endpoint and adds a local metrics process.</p>
 <pre><code>{
