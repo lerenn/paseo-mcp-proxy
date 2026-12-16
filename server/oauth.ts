@@ -125,7 +125,7 @@ export class Login implements OAuthClientProvider {
         listener.once("error", reject);
         // Otherwise the browser can't reach the listener, and the user pastes the callback.
         const bind = this.manual?.redirectUri ? loopbackBinding(this.manual.redirectUri) : undefined;
-        listener.listen(bind?.port ?? this.manual?.port ?? 0, bind?.host ?? "127.0.0.1", resolve);
+        listener.listen(bind?.port ?? (this.manual?.redirectUri ? 0 : this.manual?.port ?? 0), bind?.host ?? "127.0.0.1", resolve);
       });
       const address = listener.address();
       if (!address || typeof address === "string") throw Error();

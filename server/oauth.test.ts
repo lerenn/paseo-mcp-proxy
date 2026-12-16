@@ -161,7 +161,7 @@ it("finishes an exact non-loopback redirect URI from a pasted callback", async (
     transport: "http",
     target: origin,
     auth: "oauth",
-    oauthClient: { id: "acme-client", redirectUri },
+    oauthClient: { id: "acme-client", redirectUri, port: Number(new URL(origin).port) },
   });
   const l = login(d);
   const url = new URL(await l.begin(origin, () => {}));

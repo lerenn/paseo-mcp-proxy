@@ -345,7 +345,7 @@ export function McpProxyScreen({ theme, layout, host, navigation }: PluginScreen
     )
       return setError("Enter an API key.");
     const manual = d.auth === "oauth" && clientId !== undefined;
-    if (manual && (!/^\d+$/.test(port) || Number(port) < 1024 || Number(port) > 65535))
+    if (manual && !d.oauthClient?.redirectUri && (!/^\d+$/.test(port) || Number(port) < 1024 || Number(port) > 65535))
       return setError("Enter a callback port from 1024 to 65535.");
     let env;
     if (d.transport === "stdio" && childEnv.trim()) {
@@ -363,7 +363,7 @@ export function McpProxyScreen({ theme, layout, host, navigation }: PluginScreen
         keyEnv: keyRef,
         env,
         // Keep fields the editor doesn't show, such as scopes.
-        oauthClient: manual ? { ...d.oauthClient, id: clientId, port: Number(port), secretEnv } : undefined,
+        oauthClient: manual ? { ...d.oauthClient, id: clientId, port: d.oauthClient?.redirectUri ? d.oauthClient.port : Number(port), secretEnv } : undefined,
         args: d.transport === "stdio" ? JSON.parse(args) : [],
       });
     } catch {
@@ -1040,7 +1040,7 @@ export function McpProxyScreen({ theme, layout, host, navigation }: PluginScreen
                             )}
                           </View>
                         )}
-                      {field("Callback port", port, setPort)}
+                      {!d.oauthClient?.redirectUri && field("Callback port", port, setPort)}
                       {label("Register this redirect URL with your provider")}
                       {label(d.oauthClient?.redirectUri ?? callbackUrl(Number(port)), true)}
                     </>
