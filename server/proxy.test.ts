@@ -219,7 +219,7 @@ it.each(["browser", "manual", "registered", "public", "environment"])(
       store.secret("", d, resolved.server),
       () => store.persist(),
       resolved.server.oauthClient,
-      resolved.clientSecret,
+      resolved.clientSecret ?? store.clientSecret("", d, resolved.server),
     );
     cleanup.push(() => login.close());
     const url = new URL(await login.begin(origin, () => {}));
@@ -597,8 +597,8 @@ it("never reuses saved tokens across resolved endpoints", () => {
   const first = { ...d, target: "https://first.example.org" };
   const second = { ...d, target: "https://second.example.org" };
   store.setClientSecret("", d, "private", first);
-  expect(store.secret("", d, first).clientSecret).toBe("private");
-  expect(store.secret("", d, second).clientSecret).toBeUndefined();
+  expect(store.clientSecret("", d, first)).toBe("private");
+  expect(store.clientSecret("", d, second)).toBeUndefined();
 });
 
 it("searches and calls tools in search mode, including servers connected after the session opened", async () => {
