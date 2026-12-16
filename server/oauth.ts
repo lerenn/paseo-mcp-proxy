@@ -4,6 +4,7 @@ import { createServer } from "node:http";
 import { auth, type OAuthClientProvider } from "@modelcontextprotocol/sdk/client/auth.js";
 import { callbackUrl, loopbackBinding, type Definition, type OAuthCallback } from "../shared/contracts";
 import type { Secret } from "./store";
+import { callbackCode } from "./callback";
 
 export class SignInRequired extends Error {}
 // One listener for every sign-in that uses the configured callback, routed by state. Open only while one is pending.
@@ -159,25 +160,8 @@ export class Login implements OAuthClientProvider {
     this.complete = undefined;
   }
   async finish(value: string) {
-    let url: URL;
-    try {
-      url = new URL(value);
-    } catch {
-      throw Error("Invalid callback URL");
-    }
-    const expected = new URL(this.redirectUrl);
-    const code = url?.searchParams.get("code");
-    if (
-      !this.complete ||
-      !this.release ||
-      !url ||
-      url.origin !== expected.origin ||
-      url.pathname !== expected.pathname ||
-      url.searchParams.get("state") !== this.nonce ||
-      !code
-    )
-      throw Error("Invalid or expired callback URL");
-    return this.complete(code);
+    if (!this.complete || !this.release) throw Error("This sign-in expired or was cancelled. Start a new sign-in.");
+    return this.complete(callbackCode(value, this.redirectUrl, this.nonce));
   }
   async begin(serverUrl: string, done: (success: boolean) => void) {
     this.close();

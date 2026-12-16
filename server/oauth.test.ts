@@ -167,7 +167,9 @@ it("finishes an exact non-loopback redirect URI from a pasted callback", async (
   const url = new URL(await l.begin(origin, () => {}));
   expect(url.searchParams.get("redirect_uri")).toBe(redirectUri);
   const query = "?code=ok&state=" + url.searchParams.get("state");
-  await expect(l.finish("https://dev-box.example.ts.net/callback" + query)).rejects.toThrow("Invalid");
+  await expect(l.finish("https://dev-box.example.ts.net/callback" + query)).rejects.toThrow(
+    "isn't this sign-in's callback",
+  );
   expect(await l.finish(redirectUri + query)).toBe(true);
   expect(forms[0].get("redirect_uri")).toBe(redirectUri);
 });

@@ -6,6 +6,7 @@ const state: unknown[] = [];
 let cursor = 0;
 const mutate = vi.fn();
 const external = vi.hoisted(() => vi.fn());
+const extra = vi.hoisted(() => [] as unknown[]);
 const update = vi.fn();
 const openBrowser = vi.fn();
 const openWorkspace = vi.fn().mockResolvedValue({ id: "lab-workspace" });
@@ -60,6 +61,7 @@ vi.mock("@tanstack/react-query", () => ({
           tools: Array(10).fill({}),
           server: { name: "z", displayName: "Alpha", transport: "auto", target: "https://alpha.test", auth: "auto" },
         },
+        ...extra,
       ],
       disabled: [],
       errors: [],
@@ -84,6 +86,7 @@ function render() {
       onPress?: () => void;
       onChangeText?: (s: string) => void;
       value?: string;
+      secureTextEntry?: boolean;
     };
   };
   const nodes: Node[] = [];
@@ -291,4 +294,33 @@ it("disconnects a connected MCP from its card", () => {
   press("MCPs");
   press("Disconnect");
   expect(mutate).toHaveBeenLastCalledWith({ scope: "", name: "demo", action: "disconnect", id: "demo" });
+});
+
+it("shows the pasted callback address so a wrong paste can be seen", () => {
+  extra.push({
+    id: "docs",
+    scope: "",
+    trusted: true,
+    status: "Signing in",
+    tools: [],
+    server: { name: "example-docs", transport: "auto", target: "https://acme.example/mcp", auth: "oauth" },
+  });
+  try {
+    press("MCPs");
+    const field = () => render().find((n) => n.props.accessibilityLabel === "Callback URL")!;
+    expect(field().props.secureTextEntry).toBeFalsy();
+    field().props.onChangeText!("127.0.0.1:43210/callback?code=c&state=s");
+    expect(field().props.value).toBe("127.0.0.1:43210/callback?code=c&state=s");
+    mutate.mockClear();
+    press("Finish sign-in");
+    expect(mutate).toHaveBeenCalledWith(
+      expect.objectContaining({
+        action: "finishLogin",
+        id: "docs",
+        callback: "127.0.0.1:43210/callback?code=c&state=s",
+      }),
+    );
+  } finally {
+    extra.length = 0;
+  }
 });

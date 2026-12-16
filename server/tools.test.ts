@@ -199,7 +199,10 @@ it("finishes a sign-in from a pasted callback and rejects a wrong one", async ()
   const url = new URL((cards[0] as { item: { data: { url: string } } }).item.data.url);
   const callback = url.searchParams.get("redirect_uri") + "?code=ok&state=";
   const wrong = await call(tools, "mcp_proxy_finish_sign_in", { name: "acme-docs", callback: callback + "wrong" });
-  expect(wrong).toEqual({ isError: true, text: "Sign-in failed: Invalid or expired callback URL" });
+  expect(wrong).toEqual({
+    isError: true,
+    text: "Sign-in failed: That callback belongs to another sign-in. Use the address from the latest sign-in.",
+  });
   const done = await call(tools, "mcp_proxy_finish_sign_in", {
     name: "acme-docs",
     callback: callback + url.searchParams.get("state"),
@@ -234,7 +237,10 @@ it("cancels a waiting sign-in, closes its loopback listener and says when nothin
     name: "acme-docs",
     callback: redirect + "?code=ok&state=" + url.searchParams.get("state"),
   });
-  expect(late).toEqual({ isError: true, text: "Sign-in failed: Invalid or expired callback URL" });
+  expect(late).toEqual({
+    isError: true,
+    text: "Sign-in failed: This sign-in expired or was cancelled. Start a new sign-in.",
+  });
 
   // The card's Cancel button uses the same RPC, and a new sign-in clears the cancelled state.
   await call(tools, "mcp_proxy_sign_in", { name: "acme-docs" });
