@@ -2,7 +2,7 @@ import { setTimeout, clearTimeout } from "node:timers";
 import { randomUUID } from "node:crypto";
 import { createServer } from "node:http";
 import { auth, type OAuthClientProvider } from "@modelcontextprotocol/sdk/client/auth.js";
-import { callbackUrl, type Definition, type OAuthCallback } from "../shared/contracts";
+import { callbackUrl, loopbackBinding, type Definition, type OAuthCallback } from "../shared/contracts";
 import type { Secret } from "./store";
 
 export class SignInRequired extends Error {}
@@ -69,7 +69,7 @@ export class Login implements OAuthClientProvider {
     private callbacks?: Callbacks,
   ) {}
   get redirectUrl() {
-    if (this.manual) return this.external?.url ?? callbackUrl(this.manual.port);
+    if (this.manual) return this.manual.redirectUri ?? this.external?.url ?? callbackUrl(this.manual.port ?? 0);
     return this.secret.redirect ?? "http://127.0.0.1/callback";
   }
   get clientMetadata() {
@@ -79,7 +79,11 @@ export class Login implements OAuthClientProvider {
       grant_types: ["authorization_code", "refresh_token"],
       response_types: ["code"],
       token_endpoint_auth_method: "none",
+      ...(this.manual?.scopes?.length ? { scope: this.scope } : {}),
     };
+  }
+  private get scope() {
+    return this.manual?.scopes?.length ? this.manual.scopes.join(" ") : undefined;
   }
   state() {
     return this.nonce;
@@ -114,6 +118,7 @@ export class Login implements OAuthClientProvider {
   }
   redirectToAuthorization(url: URL) {
     if (!this.release) throw new SignInRequired("Sign in required");
+    for (const [key, value] of Object.entries(this.manual?.authorizeParams ?? {})) url.searchParams.set(key, value);
     this.url = url.href;
   }
   close() {
@@ -151,12 +156,13 @@ export class Login implements OAuthClientProvider {
       this.close();
       let ok = false;
       try {
-        ok = (await auth(this, { serverUrl, authorizationCode })) === "AUTHORIZED";
+        ok = (await auth(this, { serverUrl, authorizationCode, scope: this.scope })) === "AUTHORIZED";
       } catch {}
       done(ok);
       return ok;
     };
-    this.external = this.callbacks?.config();
+    // An exact redirect URI of a manual client wins over the shared callback.
+    this.external = this.manual?.redirectUri ? undefined : this.callbacks?.config();
     try {
       if (this.external) {
         this.release = await this.callbacks!.open(this.external, this.nonce, (url) => this.finish(url));
@@ -173,7 +179,9 @@ export class Login implements OAuthClientProvider {
         this.release = () => listener.close();
         await new Promise<void>((resolve, reject) => {
           listener.once("error", reject);
-          listener.listen(this.manual?.port ?? 0, "127.0.0.1", resolve);
+          // Otherwise the browser can't reach the listener, and the user pastes the callback.
+          const bind = this.manual?.redirectUri ? loopbackBinding(this.manual.redirectUri) : undefined;
+          listener.listen(bind?.port ?? this.manual?.port ?? 0, bind?.host ?? "127.0.0.1", resolve);
         });
         const address = listener.address();
         if (!address || typeof address === "string") throw Error();
@@ -184,7 +192,8 @@ export class Login implements OAuthClientProvider {
         this.close();
         done(false);
       }, 300000);
-      await auth(this, { serverUrl });
+      // Configured scopes win over the scopes a server advertises.
+      await auth(this, { serverUrl, scope: this.scope });
       if (!this.url) throw Error();
       return this.url;
     } catch (error) {
