@@ -14,6 +14,8 @@ export class Connection {
   status = "Connecting";
   // The last sign-in was cancelled, so the sign-in card can say so.
   signInCancelled = false;
+  // Why the last sign-in failed, in plain words; an expired link is not a failure.
+  signInFailure?: string;
   private login: Login;
   private pending?: Promise<void>;
   private next = 0;
@@ -100,6 +102,7 @@ export class Connection {
     if (!(await this.login.finish(value))) throw Error("Sign-in failed. Please retry.");
   }
   cancelSignIn() {
+    this.signInFailure = undefined;
     if (!this.login.cancel()) return false;
     this.status = "Sign in required";
     this.signInCancelled = true;
@@ -109,17 +112,20 @@ export class Connection {
   }
   async signIn() {
     this.signInCancelled = false;
+    this.signInFailure = undefined;
     this.drop();
     this.status = "Signing in";
     this.next = Infinity;
     try {
-      return await this.login.begin(this.d.target, (ok) => {
+      return await this.login.begin(this.d.target, (ok, expired) => {
         this.status = ok ? "Connecting" : "Sign in required";
+        if (!ok && !expired) this.signInFailure = "the provider did not accept it";
         this.next = 0;
         void this.refresh();
       });
     } catch (e) {
       this.status = "Sign in required";
+      this.signInFailure = e instanceof Error ? e.message.replace(/\.$/, "") : "the sign-in did not start";
       this.next = 0;
       throw e;
     }

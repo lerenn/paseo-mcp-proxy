@@ -104,7 +104,7 @@ export class Login implements OAuthClientProvider {
       throw Error("Invalid or expired callback URL");
     return this.complete(code);
   }
-  async begin(serverUrl: string, done: (success: boolean) => void) {
+  async begin(serverUrl: string, done: (success: boolean, expired?: boolean) => void) {
     this.close();
     this.nonce = randomUUID();
     this.url = undefined;
@@ -136,7 +136,7 @@ export class Login implements OAuthClientProvider {
       this.invalidateCredentials("all");
       this.timer = setTimeout(() => {
         this.close();
-        done(false);
+        done(false, true);
       }, 300000);
       await auth(this, { serverUrl });
       if (!this.url) throw Error();

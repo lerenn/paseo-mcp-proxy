@@ -130,6 +130,19 @@ export const change = defineRpc({
   output: z.object({ url: z.string().optional(), cancelled: z.boolean().optional() }),
 });
 
+// For an attention consumer (one row per pending sign-in): a fresh sign-in link per press, or finish from a pasted
+// callback, and cancel when the row is removed. The input holds only the connection ID.
+export const signInLink = defineRpc({
+  name: "mcp-proxy.sign-in-link",
+  input: z.object({ id: z.string(), callback: z.string().optional() }),
+  output: z.object({ url: z.string().optional() }),
+});
+export const cancelSignIn = defineRpc({
+  name: "mcp-proxy.cancel-sign-in",
+  input: z.object({ id: z.string() }),
+  output: z.object({ cancelled: z.boolean() }),
+});
+
 export const signInCard = {
   kind: "sign-in",
   version: 1,
