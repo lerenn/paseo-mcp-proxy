@@ -2,7 +2,7 @@ import { afterEach, expect, it } from "vitest";
 import { writeFileSync, symlinkSync, mkdtempSync, rmSync, readFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { createServer } from "node:http";
+import { createServer, get } from "node:http";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { SSEServerTransport } from "@modelcontextprotocol/sdk/server/sse.js";
 import { StreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/streamableHttp.js";
@@ -219,10 +219,12 @@ it.each(["browser", "manual", "registered", "public", "environment"])(
       store.secret("", d, resolved.server),
       () => store.persist(),
       resolved.server.oauthClient,
-      resolved.clientSecret,
+      resolved.clientSecret ?? store.clientSecret("", d, resolved.server),
     );
     cleanup.push(() => login.close());
     const url = new URL(await login.begin(origin, () => {}));
+    // A sign-in waits as long as providers keep an authorization code: up to ten minutes (RFC 6749 4.1.2).
+    expect((login as unknown as { timer: { _idleTimeout: number } }).timer._idleTimeout).toBe(600000);
     if (fixed) {
       expect(url.searchParams.get("client_id")).toBe("fixed");
       expect(url.searchParams.get("redirect_uri")).toBe("http://localhost:" + d.oauthClient!.port + "/callback");
@@ -232,11 +234,13 @@ it.each(["browser", "manual", "registered", "public", "environment"])(
     expect((await fetch(callback + "wrong")).status).toBe(400);
     const valid = callback + url.searchParams.get("state");
     if (mode === "manual") {
-      await expect(login.finish(callback + "wrong")).rejects.toThrow("Invalid");
-      await expect(login.finish(valid.replace("127.0.0.1", "example.org"))).rejects.toThrow("Invalid");
+      await expect(login.finish(callback + "wrong")).rejects.toThrow("another sign-in");
+      await expect(login.finish(valid.replace("127.0.0.1", "example.org"))).rejects.toThrow(
+        "isn't this sign-in's callback",
+      );
       expect(await login.finish(valid)).toBe(true);
     } else expect(await (await fetch(valid)).text()).toContain("Connected");
-    await expect(login.finish(valid)).rejects.toThrow("Invalid");
+    await expect(login.finish(valid)).rejects.toThrow("expired or was cancelled");
     expect(login.tokens()?.refresh_token).toBe("refresh");
     expect(challenge).toBe(url.searchParams.get("code_challenge"));
     expect(await auth(login, { serverUrl: origin })).toBe("AUTHORIZED");
@@ -316,6 +320,13 @@ it("routes concurrent sign-ins through a configured external callback", async ()
   expect(urls.map((u) => u.searchParams.get("client_id"))).toEqual(["client", "fixed"]);
   expect(registered).toEqual([[external]]);
   expect((await fetch(external + "?code=ok&state=wrong")).status).toBe(400);
+  await new Promise<void>((resolve, reject) => {
+    get({ host: "127.0.0.1", port, path: "//[" }, (response) => {
+      response.resume();
+      if (response.statusCode === 400) resolve();
+      else reject(Error("Expected malformed callback to return 400"));
+    }).on("error", reject);
+  });
   // Only the callback path answers, even while sign-ins are pending.
   for (const path of ["/other", "/mcp-callback", "/favicon.ico"])
     expect(
@@ -328,7 +339,7 @@ it("routes concurrent sign-ins through a configured external callback", async ()
   await expect(fetch("http://127.0.0.1:" + port + "/")).rejects.toThrow();
   await expect(
     connections[0].finishSignIn(external + "?code=ok&state=" + urls[0].searchParams.get("state")),
-  ).rejects.toThrow("Invalid");
+  ).rejects.toThrow("expired");
 });
 it("generates valid and distinct Paseo names", () => {
   expect(toolName("linear", "list_issues")).toBe("linear_list_issues");
@@ -590,6 +601,47 @@ it("never reuses saved tokens across resolved endpoints", () => {
   const first = { ...d, target: "https://first.example.org" };
   const second = { ...d, target: "https://second.example.org" };
   store.setClientSecret("", d, "private", first);
-  expect(store.secret("", d, first).clientSecret).toBe("private");
-  expect(store.secret("", d, second).clientSecret).toBeUndefined();
+  expect(store.clientSecret("", d, first)).toBe("private");
+  expect(store.clientSecret("", d, second)).toBeUndefined();
+});
+
+it("searches and calls tools in search mode, including servers connected after the session opened", async () => {
+  const { rt, store, scope } = setup();
+  const mcp = new McpServer({ name: "fixture", version: "1" });
+  mcp.registerTool("echo", { description: "Repeat a word", inputSchema: { word: z.string() } }, ({ word }) => ({
+    content: [{ type: "text", text: word }],
+  }));
+  mcp.registerTool("reverse", { description: "Reverse a word", inputSchema: { word: z.string() } }, ({ word }) => ({
+    content: [{ type: "text", text: [...word].reverse().join("") }],
+  }));
+  const http = new StreamableHTTPServerTransport({ sessionIdGenerator: () => "session" });
+  await mcp.connect(http);
+  cleanup.push(() => mcp.close());
+  const target = await listen(createServer((req, res) => http.handleRequest(req, res)));
+  store.write("", { servers: [], disabled: [], toolMode: "search" });
+  const opened = await rt.session(scope, new Set());
+  expect(opened.tools.map((t) => t.name)).toEqual(["mcp_search", "mcp_call"]);
+  const [search, call] = opened.tools;
+  expect((await search.execute({ query: "echo" }, context)).text).toBe("No matching MCP tools.");
+  const d = definition.parse({ name: "acme", transport: "http", target, instructions: "Use for words." });
+  store.write("", { servers: [d], disabled: [], toolMode: "search" });
+  const found = JSON.parse((await search.execute({ query: "repeat word" }, context)).text!);
+  expect(found.map((t: { name: string }) => t.name)).toEqual(["acme_echo", "acme_reverse"]);
+  expect(found[0]).toMatchObject({ mcp: "acme", description: "Repeat a word" });
+  expect(found[0].inputSchema.properties.word).toBeDefined();
+  expect((await call.execute({ name: "acme_reverse", arguments: { word: "abc" } }, context)).text).toContain("cba");
+  expect((await call.execute({ name: "acme_missing", arguments: {} }, context)).isError).toBe(true);
+  store.write("", { servers: [d], disabled: [] });
+  expect((await rt.session("", new Set())).tools.map((t) => t.name)).toEqual(["acme_echo", "acme_reverse"]);
+  store.write("", { servers: [d], disabled: [], toolMode: "search" });
+  const reopened = await rt.session(scope, new Set(["mcp_call"]));
+  expect(reopened.instructions).toEqual([]);
+  expect(reopened.tools.map((t) => t.name)).toEqual(["mcp_search"]);
+  expect(reopened.tools[0].description).toContain("MCP acme: Use for words.");
+  const pending = call.execute({ name: "acme_reverse", arguments: { word: "abc" } }, context);
+  store.write("", { servers: [{ ...d, disabledTools: ["reverse"] }], disabled: [], toolMode: "search" });
+  expect((await pending).isError).toBe(true);
+  expect((await call.execute({ name: "acme_reverse", arguments: { word: "abc" } }, context)).isError).toBe(true);
+  store.write(scope, { servers: [], disabled: ["acme"] });
+  expect((await call.execute({ name: "acme_echo", arguments: { word: "hi" } }, context)).isError).toBe(true);
 });

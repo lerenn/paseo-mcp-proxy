@@ -4,6 +4,7 @@ import { createServer } from "node:http";
 import { auth, type OAuthClientProvider } from "@modelcontextprotocol/sdk/client/auth.js";
 import { callbackUrl, loopbackBinding, type Definition, type OAuthCallback } from "../shared/contracts";
 import type { Secret } from "./store";
+import { callbackCode } from "./callback";
 
 export class SignInRequired extends Error {}
 // One listener for every sign-in that uses the configured callback, routed by state. Open only while one is pending.
@@ -27,22 +28,24 @@ export class Callbacks {
   // Where the listener sees a redirect URI, after a reverse proxy maps the callback's path to c.path.
   private static local(c: OAuthCallback, redirect: string) {
     const base = new URL(c.url).pathname;
-    const rest = new URL(redirect).pathname.slice(base.replace(/\/$/, "").length);
-    return ((c.path ?? base).replace(/\/$/, "") + rest).replace(/^$/, "/") || "/";
+    const path = new URL(redirect).pathname;
+    const local = c.path ?? base;
+    if (path === base) return local;
+    return local.replace(/\/$/, "") + path.slice(base.replace(/\/$/, "").length);
   }
   async open(c: OAuthCallback, state: string, finish: (url: string) => Promise<boolean>, redirect = c.url) {
     const key = JSON.stringify(c);
     if (this.listener && this.listener.key !== key) throw Error("OAuth callback settings changed. Retry sign-in.");
     if (!this.listener) {
       const server = createServer(async (req, res) => {
-        const request = new URL(req.url ?? "/", c.url);
-        res.setHeader("connection", "close");
-        // Answer only the callback path and the paths of pending sign-ins, so nothing else is exposed.
-        const paths = [...this.pending.values()].map((p) => p.path);
-        if (request.pathname !== Callbacks.local(c, c.url) && !paths.includes(request.pathname))
-          return void res.writeHead(404).end();
-        const pending = this.pending.get(request.searchParams.get("state") ?? "");
         try {
+          const request = new URL(req.url ?? "/", c.url);
+          res.setHeader("connection", "close");
+          // Answer only the callback path and the paths of pending sign-ins, so nothing else is exposed.
+          const paths = [...this.pending.values()].map((p) => p.path);
+          if (request.pathname !== Callbacks.local(c, c.url) && !paths.includes(request.pathname))
+            return void res.writeHead(404).end();
+          const pending = this.pending.get(request.searchParams.get("state") ?? "");
           if (!pending || pending.path !== request.pathname) throw Error();
           const url = new URL(pending.redirect);
           url.search = request.search;
@@ -142,6 +145,10 @@ export class Login implements OAuthClientProvider {
     for (const [key, value] of Object.entries(this.manual?.authorizeParams ?? {})) url.searchParams.set(key, value);
     this.url = url.href;
   }
+  // The consent page of the sign-in in progress.
+  get pending() {
+    return this.release ? this.url : undefined;
+  }
   close() {
     clearTimeout(this.timer);
     this.release?.();
@@ -149,25 +156,8 @@ export class Login implements OAuthClientProvider {
     this.complete = undefined;
   }
   async finish(value: string) {
-    let url: URL;
-    try {
-      url = new URL(value);
-    } catch {
-      throw Error("Invalid callback URL");
-    }
-    const expected = new URL(this.redirectUrl);
-    const code = url?.searchParams.get("code");
-    if (
-      !this.complete ||
-      !this.release ||
-      !url ||
-      url.origin !== expected.origin ||
-      url.pathname !== expected.pathname ||
-      url.searchParams.get("state") !== this.nonce ||
-      !code
-    )
-      throw Error("Invalid or expired callback URL");
-    return this.complete(code);
+    if (!this.complete || !this.release) throw Error("This sign-in expired or was cancelled. Start a new sign-in.");
+    return this.complete(callbackCode(value, this.redirectUrl, this.nonce));
   }
   async begin(serverUrl: string, done: (success: boolean) => void) {
     this.close();
@@ -186,6 +176,15 @@ export class Login implements OAuthClientProvider {
     const shared = this.callbacks?.config();
     const redirect = this.manual?.redirectUri;
     this.external = shared && (!redirect || Callbacks.covers(shared, redirect)) ? shared : undefined;
+    // Registration is the only JSON POST that auth() makes, so its status tells a refusal from other failures.
+    let refused: string | undefined;
+    const fetchFn: typeof fetch = async (input, init) => {
+      const response = await fetch(input, init);
+      const json = new Headers(init?.headers).get("content-type")?.startsWith("application/json");
+      if (init?.method === "POST" && json && (response.status === 401 || response.status === 403))
+        refused = new URL(input instanceof Request ? input.url : input).hostname;
+      return response;
+    };
     try {
       if (this.external) {
         this.release = await this.callbacks!.open(this.external, this.nonce, (url) => this.finish(url), redirect);
@@ -202,9 +201,8 @@ export class Login implements OAuthClientProvider {
         this.release = () => listener.close();
         await new Promise<void>((resolve, reject) => {
           listener.once("error", reject);
-          // Otherwise the browser can't reach the listener, and the user pastes the callback.
           const bind = this.manual?.redirectUri ? loopbackBinding(this.manual.redirectUri) : undefined;
-          listener.listen(bind?.port ?? this.manual?.port ?? 0, bind?.host ?? "127.0.0.1", resolve);
+          listener.listen(bind?.port ?? (this.manual?.redirectUri ? 0 : this.manual?.port ?? 0), bind?.host ?? "127.0.0.1", resolve);
         });
         const address = listener.address();
         if (!address || typeof address === "string") throw Error();
@@ -214,9 +212,9 @@ export class Login implements OAuthClientProvider {
       this.timer = setTimeout(() => {
         this.close();
         done(false);
-      }, 300000);
+      }, 600000);
       // Configured scopes win over the scopes a server advertises.
-      await auth(this, { serverUrl, scope: this.scope });
+      await auth(this, { serverUrl, fetchFn, scope: this.scope });
       if (!this.url) throw Error();
       return this.url;
     } catch (error) {
@@ -228,6 +226,13 @@ export class Login implements OAuthClientProvider {
       if (error instanceof Error && error.message.startsWith("OAuth callback")) throw error;
       if (error instanceof Error && error.message.includes("does not support dynamic client registration"))
         throw Error("This provider requires a registered app. Edit this MCP and select Browser OAuth → Manual client.");
+      if (refused)
+        throw Error(
+          refused +
+            " only allows approved apps to sign in. Without an app of your own registered with " +
+            refused +
+            " (Edit this MCP → Browser OAuth → Manual client), this server can't be used through the proxy.",
+        );
       throw Error("OAuth discovery or client registration failed");
     }
   }

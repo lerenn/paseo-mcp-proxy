@@ -1,0 +1,279 @@
+import { afterEach, expect, it } from "vitest";
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { createServer } from "node:http";
+import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
+import { StreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/streamableHttp.js";
+import type { AgentToolDefinition, PluginServerContext } from "@getpaseo/plugin/server";
+import { z } from "zod";
+import { Store } from "./store";
+import { read } from "../shared/contracts";
+import { loopback } from "./tools";
+
+const cleanup: Array<() => unknown> = [];
+afterEach(async () => {
+  for (const fn of cleanup.reverse()) await fn();
+  cleanup.length = 0;
+});
+async function listen(server: ReturnType<typeof createServer>) {
+  await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+  cleanup.push(() => {
+    server.closeAllConnections();
+    server.close();
+  });
+  const address = server.address();
+  if (typeof address !== "object" || !address) throw Error();
+  return "http://127.0.0.1:" + address.port;
+}
+// An MCP behind browser OAuth with dynamic client registration.
+async function oauthMcp() {
+  const mcp = new McpServer({ name: "acme-docs", version: "1" });
+  mcp.registerTool("lookup", { inputSchema: { word: z.string() } }, ({ word }) => ({
+    content: [{ type: "text", text: "found " + word }],
+  }));
+  const http = new StreamableHTTPServerTransport({ sessionIdGenerator: () => "session" });
+  await mcp.connect(http);
+  cleanup.push(() => mcp.close());
+  let origin = "";
+  origin = await listen(
+    createServer(async (req, res) => {
+      if (req.headers.authorization === "Bearer token") return http.handleRequest(req, res);
+      res.setHeader("content-type", "application/json");
+      let body = "";
+      for await (const part of req) body += part;
+      if (req.url?.includes("oauth-protected-resource"))
+        res.end(JSON.stringify({ resource: origin, authorization_servers: [origin] }));
+      else if (req.url?.includes("well-known"))
+        res.end(
+          JSON.stringify({
+            issuer: origin,
+            authorization_endpoint: origin + "/authorize",
+            token_endpoint: origin + "/token",
+            registration_endpoint: origin + "/register",
+            response_types_supported: ["code"],
+            code_challenge_methods_supported: ["S256"],
+          }),
+        );
+      else if (req.url === "/register") res.end(JSON.stringify({ ...JSON.parse(body), client_id: "client" }));
+      else if (req.url === "/token") res.end(JSON.stringify({ access_token: "token", token_type: "Bearer" }));
+      else res.writeHead(401, { "www-authenticate": "Bearer" }).end();
+    }),
+  );
+  return origin;
+}
+function plugin() {
+  const dir = mkdtempSync(join(tmpdir(), "tools-"));
+  cleanup.push(() => rmSync(dir, { recursive: true, force: true }));
+  const store = new Store(dir);
+  const hooks = new Map<string, Function>();
+  const handlers = new Map<unknown, Function>();
+  return import("../index.server").then(({ default: contribute }) => {
+    const previous = process.env.PASEO_HOME;
+    process.env.PASEO_HOME = dir;
+    try {
+      cleanup.push(
+        contribute({
+          handle(contract: unknown, fn: Function) {
+            handlers.set(contract, fn);
+          },
+          addHook(name: string, fn: Function) {
+            hooks.set(name, fn);
+          },
+        } as unknown as PluginServerContext),
+      );
+    } finally {
+      if (previous === undefined) delete process.env.PASEO_HOME;
+      else process.env.PASEO_HOME = previous;
+    }
+    const cards: unknown[] = [];
+    const paseo = {
+      projects: { list: async () => ({ projects: [] }) },
+      agents: { ref: (id: string) => ({ timeline: { append: async (item: unknown) => cards.push({ id, item }) } }) },
+    };
+    const agent = { id: "agent-1234567", title: "Docs helper", workspaceId: null, cwd: "/example/app" };
+    const ctx = { paseo, agent, signal: new AbortController().signal };
+    async function open(extra: Record<string, unknown> = {}) {
+      const request = { cwd: agent.cwd, workspaceId: null, purpose: "interactive", tools: [], ...extra };
+      const result = await hooks.get("agent.open.before")!({ request }, ctx);
+      return (result?.tools ?? []) as AgentToolDefinition[];
+    }
+    async function call(tools: AgentToolDefinition[], name: string, input: unknown) {
+      const tool = tools.find((t) => t.name === name)!;
+      return tool.execute(tool.input.parse(input), ctx as never);
+    }
+    const rpc = (contract: unknown, input: unknown) => handlers.get(contract)!(input, ctx);
+    const turnEnd = () => hooks.get("agent.turn.after")!({ agent, turnId: "turn" }, ctx);
+    return { dir, store, open, call, cards, rpc, turnEnd };
+  });
+}
+const names = (tools: AgentToolDefinition[]) => tools.map((t) => t.name).filter((n) => n.startsWith("mcp_proxy_"));
+
+it("attaches the management tools only when the global config opts in", async () => {
+  const { store, open } = await plugin();
+  expect(names(await open())).toEqual([]);
+  store.write("", { servers: [], disabled: [], agentTools: true });
+  expect(names(await open())).toEqual([
+    "mcp_proxy_list",
+    "mcp_proxy_save",
+    "mcp_proxy_change",
+    "mcp_proxy_sign_in",
+    "mcp_proxy_finish_sign_in",
+  ]);
+  expect(names(await open({ background: true }))).toEqual([]);
+  expect(names(await open({ capabilities: { tools: false, disabledTools: [] } }))).toEqual([]);
+  expect(names(await open({ capabilities: { tools: true, disabledTools: ["mcp_proxy_save"] } }))).not.toContain(
+    "mcp_proxy_save",
+  );
+  const taken = [{ name: "mcp_proxy_list", description: "", input: z.object({}), execute: () => ({}) }];
+  expect(names(await open({ tools: taken }))).toHaveLength(5);
+  for (const tool of await open()) expect(() => z.toJSONSchema(tool.input)).not.toThrow();
+});
+
+it("adds an OAuth MCP, signs in through the chat card and calls its tools", async () => {
+  const { store, open, call, cards, rpc, turnEnd } = await plugin();
+  store.write("", { servers: [], disabled: [], agentTools: true });
+  const target = await oauthMcp();
+  let tools = await open();
+  const saved = await call(tools, "mcp_proxy_save", {
+    server: { name: "acme-docs", displayName: "Acme Docs", transport: "http", target, auth: "oauth" },
+  });
+  expect(saved.text).toBe("Added acme-docs. Status: Sign in required. Call mcp_proxy_sign_in to sign in.");
+  expect(store.load("").agentTools).toBe(true);
+  const listed = await call(tools, "mcp_proxy_list", {});
+  expect(listed.structuredContent).toMatchObject({
+    mcps: [{ name: "acme-docs", scope: "global", status: "Sign in required", tools: 0 }],
+    errors: [],
+  });
+
+  const started = await call(tools, "mcp_proxy_sign_in", { name: "acme-docs" });
+  expect(started.isError).toBeFalsy();
+  // The card waits for the turn to end, so it isn't folded into the tool calls.
+  expect(cards).toEqual([]);
+  await call(tools, "mcp_proxy_sign_in", { name: "acme-docs" });
+  await turnEnd();
+  expect(cards).toEqual([
+    {
+      id: "agent-1234567",
+      item: expect.objectContaining({
+        type: "plugin",
+        kind: "sign-in",
+        version: 1,
+        data: { scope: "", name: "acme-docs", title: "Acme Docs", url: expect.stringContaining(target + "/authorize") },
+      }),
+    },
+  ]);
+  const url = new URL((cards[0] as { item: { data: { url: string } } }).item.data.url);
+  expect(started.text).not.toContain(url.href);
+  // The fixture's callback is loopback, so the agent is told how to finish by hand.
+  expect(started.text).toContain("call mcp_proxy_finish_sign_in");
+  await turnEnd();
+  expect(cards).toHaveLength(1);
+  // The card reads its status through the screen's RPC.
+  const status = async () => (await rpc(read, { scope: "" })).rows[0];
+  expect((await status()).status).toBe("Signing in");
+  // Only the card with the current link offers it.
+  expect((await status()).signIn).toBe(url.href);
+  const callback = url.searchParams.get("redirect_uri") + "?code=ok&state=" + url.searchParams.get("state");
+  expect(await (await fetch(callback)).text()).toContain("Connected");
+  await expect.poll(async () => (await status()).status).toBe("Connected");
+
+  tools = await open();
+  const lookup = tools.find((t) => t.name.startsWith("acme_docs_lookup"))!;
+  expect((await lookup.execute({ word: "pelican" }, { signal: new AbortController().signal } as never)).text).toContain(
+    "found pelican",
+  );
+  const activity = (await rpc(read, { scope: "" })).activity.join("\n");
+  expect(activity).toContain('acme-docs · Added by agent "Docs helper"');
+  expect(activity).toContain('acme-docs · Sign-in started by agent "Docs helper"');
+});
+
+it("finishes a sign-in from a pasted callback and rejects a wrong one", async () => {
+  const { store, open, call, cards, rpc, turnEnd } = await plugin();
+  store.write("", { servers: [], disabled: [], agentTools: true });
+  const target = await oauthMcp();
+  const tools = await open();
+  await call(tools, "mcp_proxy_save", { server: { name: "acme-docs", transport: "http", target, auth: "oauth" } });
+  await call(tools, "mcp_proxy_sign_in", { name: "acme-docs" });
+  await turnEnd();
+  const url = new URL((cards[0] as { item: { data: { url: string } } }).item.data.url);
+  const callback = url.searchParams.get("redirect_uri") + "?code=ok&state=";
+  const wrong = await call(tools, "mcp_proxy_finish_sign_in", { name: "acme-docs", callback: callback + "wrong" });
+  expect(wrong).toEqual({
+    isError: true,
+    text: "Sign-in failed: That callback belongs to another sign-in. Use the address from the latest sign-in.",
+  });
+  const done = await call(tools, "mcp_proxy_finish_sign_in", {
+    name: "acme-docs",
+    callback: callback + url.searchParams.get("state"),
+  });
+  expect(done.text).toMatch(/^Signed in to acme-docs\. Status: (Connected|Connecting)\.$/);
+  await expect.poll(async () => (await rpc(read, { scope: "" })).rows[0].status).toBe("Connected");
+});
+
+it("changes, removes and validates MCPs through the screen's checks", async () => {
+  const { dir, store, open, call, rpc } = await plugin();
+  store.write("", { servers: [], disabled: [], agentTools: true });
+  const tools = await open();
+  const save = tools.find((t) => t.name === "mcp_proxy_save")!;
+  expect(save.input.safeParse({ server: { name: "acme_docs", transport: "http", target: "https://x" } }).success).toBe(
+    false,
+  );
+  expect(
+    save.input.safeParse({ server: { name: "acme", transport: "stdio", target: "x", auth: "oauth" } }).success,
+  ).toBe(false);
+  // A tiny stdio MCP with one tool.
+  const script = `require("node:readline").createInterface({input:process.stdin}).on("line",line=>{
+ const {id,method,params}=JSON.parse(line)
+ if(id==null)return
+ const result=method==="initialize"?{protocolVersion:params.protocolVersion,capabilities:{tools:{}},serverInfo:{name:"fixture",version:"1"}}:
+ {tools:[{name:"list",inputSchema:{type:"object"}}]}
+ console.log(JSON.stringify({jsonrpc:"2.0",id,result}))
+ })`;
+  const stdio = { name: "acme-files", transport: "stdio", target: process.execPath, args: ["-e", script] };
+  expect((await call(tools, "mcp_proxy_save", { server: stdio })).text).toBe("Added acme-files. Status: Connected.");
+  expect((await call(tools, "mcp_proxy_save", { server: { ...stdio, displayName: "Files" } })).text).toMatch(
+    /^Updated acme-files\./,
+  );
+  for (const action of ["disconnect", "connect", "disable", "enable"])
+    expect((await call(tools, "mcp_proxy_change", { name: "acme-files", action })).isError).toBeFalsy();
+  expect(new Store(dir).isDisabled("", store.load("").servers[0])).toBe(false);
+  const missing = await call(tools, "mcp_proxy_change", { name: "nothing", action: "connect" });
+  expect(missing).toEqual({ isError: true, text: expect.stringContaining("No MCP with ID nothing") });
+  const signIn = await call(tools, "mcp_proxy_sign_in", { name: "acme-files" });
+  expect(signIn).toEqual({ isError: true, text: "Sign-in failed: Enable and trust the server first" });
+  expect((await call(tools, "mcp_proxy_change", { name: "acme-files", action: "remove" })).text).toBe(
+    "Removed acme-files.",
+  );
+  expect(store.load("")).toEqual({ servers: [], disabled: [], agentTools: true });
+  const activity = (await rpc(read, { scope: "" })).activity.map((a: string) => a.split(" · ").slice(2).join(" · "));
+  expect(activity.filter((a: string) => a.includes("by agent"))).toEqual([
+    'acme-files · Removed by agent "Docs helper"',
+    'acme-files · Enabled by agent "Docs helper"',
+    'acme-files · Disabled by agent "Docs helper"',
+    'acme-files · Connected by agent "Docs helper"',
+    'acme-files · Disconnected by agent "Docs helper"',
+    'acme-files · Updated by agent "Docs helper"',
+    'acme-files · Added by agent "Docs helper"',
+  ]);
+});
+
+it("asks for a pasted callback only when the redirect is loopback", () => {
+  const signIn = (redirect: string) =>
+    "https://auth.example.com/authorize?state=x&redirect_uri=" + encodeURIComponent(redirect);
+  expect(loopback(signIn("http://127.0.0.1:41000/callback"))).toBe(true);
+  expect(loopback(signIn("http://localhost:43127/callback"))).toBe(true);
+  expect(loopback(signIn("https://dev-box.example.ts.net/mcp-callback"))).toBe(false);
+  expect(loopback("https://auth.example.com/authorize")).toBe(false);
+});
+
+it("blocks existing sessions from listing or adding commands after opt-out", async () => {
+  const { store, open, call } = await plugin();
+  store.write("", { servers: [], disabled: [], agentTools: true });
+  const tools = await open();
+  store.write("", { servers: [], disabled: [] });
+  const server = { name: "local", transport: "stdio", target: process.execPath, args: ["--version"] };
+  expect((await call(tools, "mcp_proxy_save", { server })).text).toBe("Agent management is disabled.");
+  expect((await call(tools, "mcp_proxy_list", {})).isError).toBe(true);
+  expect(store.load("").servers).toEqual([]);
+});
