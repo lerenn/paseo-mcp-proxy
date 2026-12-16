@@ -217,7 +217,7 @@ export class Login implements OAuthClientProvider {
       this.timer = setTimeout(() => {
         this.close();
         done(false);
-      }, 300000);
+      }, 600000);
       // Configured scopes win over the scopes a server advertises.
       await auth(this, { serverUrl, scope: this.scope, fetchFn });
       if (!this.url) throw Error();
