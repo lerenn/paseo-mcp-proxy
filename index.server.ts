@@ -1,10 +1,13 @@
+import { randomUUID } from "node:crypto";
 import { homedir } from "node:os";
 import { join, sep } from "node:path";
 import type { PluginServerContext } from "@getpaseo/plugin/server";
 import type { PaseoApi } from "@getpaseo/client";
-import { read, change, attention } from "./shared/contracts";
+import type { RpcInput } from "@getpaseo/plugin";
+import { read, change, attention, signInCard } from "./shared/contracts";
 import { Store, digest } from "./server/store";
 import { ProxyRuntime } from "./server/proxy";
+import { agentTools, type Capabilities } from "./server/tools";
 
 export default function contribute(server: PluginServerContext) {
   const store = new Store(process.env.PASEO_HOME || join(homedir(), ".paseo"));
@@ -35,28 +38,50 @@ export default function contribute(server: PluginServerContext) {
     last = 0;
     await discover(paseo);
   });
+  async function scopeOf(agent: { workspaceId: string | null; cwd: string }, paseo: PaseoApi) {
+    if (!agent.workspaceId) {
+      await discover(paseo).catch(() => {});
+      return (
+        [...rt.projects]
+          .filter((p) => agent.cwd === p || agent.cwd.startsWith(p + sep))
+          .sort((a, b) => b.length - a.length)[0] ?? ""
+      );
+    }
+    const w = await paseo.workspaces
+      .ref(agent.workspaceId)
+      .refresh()
+      .catch(() => null);
+    if (!w) return undefined;
+    rt.projects.add(w.projectRootPath);
+    return w.projectRootPath;
+  }
+  // A card appended during a turn folds into the collapsed tool calls, so cards wait for the turn to end.
+  const cards = new Map<string, Map<string, { scope: string; name: string; title: string; url: string }>>();
+  function card(agentId: string, data: { scope: string; name: string; title: string; url: string }) {
+    if (!cards.has(agentId)) cards.set(agentId, new Map());
+    cards.get(agentId)!.set(data.scope + "\n" + data.name, data);
+  }
+  server.addHook("agent.turn.after", async ({ agent }, { paseo }) => {
+    const pending = cards.get(agent.id);
+    cards.delete(agent.id);
+    for (const data of pending?.values() ?? [])
+      await paseo.agents
+        .ref(agent.id)
+        .timeline.append({ type: "plugin", id: randomUUID(), kind: signInCard.kind, version: signInCard.version, data })
+        .catch(() => {});
+  });
   server.addHook("agent.open.before", async ({ request }, { paseo }) => {
     if (request.purpose === "history") return;
-    let scope = "";
-    if (!request.workspaceId) {
-      await discover(paseo).catch(() => {});
-      scope =
-        [...rt.projects]
-          .filter((p) => request.cwd === p || request.cwd.startsWith(p + sep))
-          .sort((a, b) => b.length - a.length)[0] ?? "";
-    } else {
-      const w = await paseo.workspaces
-        .ref(request.workspaceId)
-        .refresh()
-        .catch(() => null);
-      if (!w) return;
-      scope = w.projectRootPath;
-      rt.projects.add(scope);
-    }
-    const { tools, instructions } = await rt.session(scope, new Set(request.tools.map((t) => t.name)));
+    const scope = await scopeOf(request, paseo);
+    if (scope === undefined) return;
+    const taken = new Set(request.tools.map((t) => t.name));
+    // Older hosts send no capabilities and always deliver attached tools.
+    const capabilities = (request as { capabilities?: Capabilities }).capabilities;
+    const managed = agentsManage(request) ? agentTools({ rt, store, apply, scopeOf, card }, taken, capabilities) : [];
+    const { tools, instructions } = await rt.session(scope, taken);
     return {
       ...request,
-      tools: [...request.tools, ...tools],
+      tools: [...request.tools, ...managed, ...tools],
       ...(instructions.length ? { appendSystemPrompt: [...(request.appendSystemPrompt ?? []), ...instructions] } : {}),
     };
   });
@@ -69,7 +94,15 @@ export default function contribute(server: PluginServerContext) {
     if (scope && !rt.projects.has(scope)) throw Error("Unknown project");
     return { ...rt.reconcile(scope, overview), projectNames, unnamedKeys };
   });
-  server.handle(change, async ({ action, name, scope, id, server: d, key, clientSecret, callback }) => {
+  function agentsManage(request: { background?: boolean }) {
+    if (request.background) return false;
+    try {
+      return !!store.load("").agentTools;
+    } catch {
+      return false;
+    }
+  }
+  async function apply({ action, name, scope, id, server: d, key, clientSecret, callback }: RpcInput<typeof change>) {
     if (scope && !rt.projects.has(scope)) throw Error("Unknown project");
     const config = store.load(scope);
     const prev = config.servers.find((s) => s.name === name);
@@ -124,7 +157,8 @@ export default function contribute(server: PluginServerContext) {
     }
     rt.reconcile(scope);
     return {};
-  });
+  }
+  server.handle(change, apply);
   return () => {
     clearInterval(timer);
     rt.close();

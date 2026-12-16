@@ -89,6 +89,18 @@ Both resolve tools when called, so an MCP connected or signed in after the sessi
 
 Run `npm run typecheck` and `npm test` locally. Tests use loopback servers and a child process.
 
+## Agent tools
+
+Set `"agentTools": true` in the global config.json to let agents manage MCPs from chat. It is off by default. Each new interactive session then gets five tools:
+
+- `mcp_proxy_list` lists the MCPs this workspace uses, with scope, status, tool count and definition.
+- `mcp_proxy_save` adds a global MCP or replaces the one with the same ID. It takes the same definition as config.json, plus an optional `key` or `clientSecret`.
+- `mcp_proxy_change` connects, disconnects, enables, disables or removes an MCP.
+- `mcp_proxy_sign_in` starts a browser sign-in and, when the turn ends, puts a card in the agent's chat. The card has a button that opens the sign-in page, and shows **Connected** with the tool count when sign-in completes. If the link expires, **New link** starts again.
+- `mcp_proxy_finish_sign_in` finishes a sign-in with the callback URL from the browser, when the browser cannot reach the daemon.
+
+Agents change MCPs through the same checks as the MCP Proxy screen, and each change appears in **Activity** with the agent's name. Agents can add local commands to the global config, which run with daemon privileges, so enable this only for agents you trust with the daemon. Agents cannot trust project definitions. Background agents and providers without attached tools get no agent tools.
+
 ## Environment variables
 
 In **Add MCP** or **Edit**, choose **API key → Environment variable** or **Browser OAuth → Manual client → Environment variable**. Enter a variable name such as `SERVICE_KEY`. To supply a client ID from the environment, enter `${SERVICE_CLIENT_ID}` in **Client ID**.

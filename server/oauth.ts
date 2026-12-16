@@ -72,6 +72,10 @@ export class Login implements OAuthClientProvider {
     for (const [key, value] of Object.entries(this.manual?.authorizeParams ?? {})) url.searchParams.set(key, value);
     this.url = url.href;
   }
+  // The consent page of the sign-in in progress.
+  get pending() {
+    return this.listener ? this.url : undefined;
+  }
   close() {
     clearTimeout(this.timer);
     this.listener?.close();
