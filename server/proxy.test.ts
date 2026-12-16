@@ -232,11 +232,13 @@ it.each(["browser", "manual", "registered", "public", "environment"])(
     expect((await fetch(callback + "wrong")).status).toBe(400);
     const valid = callback + url.searchParams.get("state");
     if (mode === "manual") {
-      await expect(login.finish(callback + "wrong")).rejects.toThrow("Invalid");
-      await expect(login.finish(valid.replace("127.0.0.1", "example.org"))).rejects.toThrow("Invalid");
+      await expect(login.finish(callback + "wrong")).rejects.toThrow("another sign-in");
+      await expect(login.finish(valid.replace("127.0.0.1", "example.org"))).rejects.toThrow(
+        "isn't this sign-in's callback",
+      );
       expect(await login.finish(valid)).toBe(true);
     } else expect(await (await fetch(valid)).text()).toContain("Connected");
-    await expect(login.finish(valid)).rejects.toThrow("Invalid");
+    await expect(login.finish(valid)).rejects.toThrow("expired or was cancelled");
     expect(login.tokens()?.refresh_token).toBe("refresh");
     expect(challenge).toBe(url.searchParams.get("code_challenge"));
     expect(await auth(login, { serverUrl: origin })).toBe("AUTHORIZED");
