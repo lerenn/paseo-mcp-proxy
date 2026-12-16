@@ -9,7 +9,7 @@ export const RETRY = "Press Sign in to try again.";
 export const PASTE_FIELD = {
   name: "callback",
   label: "Paste the address the browser shows",
-  placeholder: "Paste the code",
+  placeholder: "Paste the address",
   secret: true,
   submitLabel: "Finish",
 };
