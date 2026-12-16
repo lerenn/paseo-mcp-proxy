@@ -4,8 +4,8 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createServer } from "node:http";
 import { Store } from "./store";
-import { Login } from "./oauth";
-import { definition, loopbackBinding } from "../shared/contracts";
+import { Callbacks, Login } from "./oauth";
+import { config, definition, loopbackBinding, type OAuthCallback } from "../shared/contracts";
 
 const cleanup: Array<() => unknown> = [];
 afterEach(async () => {
@@ -186,4 +186,79 @@ it("validates redirect URIs and finds where a loopback one binds", () => {
   expect(loopbackBinding("http://[::1]:8090/cb")).toEqual({ host: "::1", port: 8090 });
   expect(loopbackBinding("https://127.0.0.1:8090/cb")).toBeUndefined();
   expect(loopbackBinding("https://dev-box.example.ts.net/oauth/callback")).toBeUndefined();
+});
+
+// A manual client whose redirectUri sits under the shared callback, and one plain sign-in on the shared callback.
+async function shared(c: OAuthCallback, redirectUri: string) {
+  const { origin, forms } = await provider();
+  const callbacks = new Callbacks(() => c);
+  const make = (oauthClient: object) => {
+    const d = definition.parse({
+      name: "example-slack",
+      transport: "http",
+      target: origin,
+      auth: "oauth",
+      oauthClient,
+    });
+    const dir = mkdtempSync(join(tmpdir(), "oauth-"));
+    cleanup.push(() => rmSync(dir, { recursive: true, force: true }));
+    const store = new Store(dir);
+    const l = new Login(store.secret("", d), () => store.persist(), d.oauthClient, undefined, callbacks);
+    cleanup.push(() => l.close());
+    return l;
+  };
+  return { origin, forms, slack: make({ id: "T000", redirectUri }), other: make({ id: "U000", port: 43127 }) };
+}
+
+it("finishes a manual client's redirectUri under the shared callback through the shared listener", async () => {
+  const port = await freePort();
+  const base = "http://127.0.0.1:" + port + "/oauth/callback";
+  const c = config.parse({ oauthCallback: { url: base, port } }).oauthCallback!;
+  const redirectUri = base + "/example-slack";
+  const { origin, forms, slack, other } = await shared(c, redirectUri);
+  // Another sign-in keeps the shared listener open; the sub-path answers only while its own sign-in waits.
+  const first = new URL(await other.begin(origin, () => {}));
+  expect(first.searchParams.get("redirect_uri")).toBe(base);
+  expect((await fetch(redirectUri + "?code=ok&state=x")).status).toBe(404);
+  const url = new URL(await slack.begin(origin, () => {}));
+  expect(url.searchParams.get("redirect_uri")).toBe(redirectUri);
+  const query = "?code=ok&state=" + url.searchParams.get("state");
+  for (const path of ["/oauth/callback/other", "/oauth/callback/example-slack/x", "/other", "/"])
+    expect((await fetch("http://127.0.0.1:" + port + path + query)).status).toBe(404);
+  // The plain callback path does not finish a sign-in that registered the sub-path.
+  expect((await fetch(base + query)).status).toBe(400);
+  expect(await (await fetch(redirectUri + query)).text()).toContain("Connected");
+  expect(forms[0].get("redirect_uri")).toBe(redirectUri);
+  expect((await fetch(redirectUri + query)).status).toBe(404);
+  // The plain sign-in still finishes on the shared path.
+  expect(await (await fetch(base + "?code=ok&state=" + first.searchParams.get("state"))).text()).toContain("Connected");
+});
+
+it("maps a redirectUri under a proxied shared callback to the listener's path", async () => {
+  const port = await freePort();
+  const c = config.parse({
+    oauthCallback: { url: "https://proxy.example:8447/oauth/callback", port, path: "/" },
+  }).oauthCallback!;
+  const redirectUri = "https://proxy.example:8447/oauth/callback/example-slack";
+  const { origin, forms, slack } = await shared(c, redirectUri);
+  const url = new URL(await slack.begin(origin, () => {}));
+  expect(url.searchParams.get("redirect_uri")).toBe(redirectUri);
+  const query = "?code=ok&state=" + url.searchParams.get("state");
+  expect(await (await fetch("http://127.0.0.1:" + port + "/example-slack" + query)).text()).toContain("Connected");
+  expect(forms[0].get("redirect_uri")).toBe(redirectUri);
+});
+
+it("keeps a loopback redirectUri on its own listener when a shared callback is configured", async () => {
+  const port = await freePort();
+  const c = config.parse({
+    oauthCallback: { url: "http://127.0.0.1:" + port + "/oauth/callback", port },
+  }).oauthCallback!;
+  const redirectUri = "http://127.0.0.1:" + (await freePort()) + "/oauth/callback";
+  const { origin, slack } = await shared(c, redirectUri);
+  const url = new URL(await slack.begin(origin, () => {}));
+  expect(url.searchParams.get("redirect_uri")).toBe(redirectUri);
+  await expect(fetch("http://127.0.0.1:" + port + "/oauth/callback")).rejects.toThrow();
+  expect(await (await fetch(redirectUri + "?code=ok&state=" + url.searchParams.get("state"))).text()).toContain(
+    "Connected",
+  );
 });
