@@ -7,6 +7,8 @@ import { Connection } from "./connection";
 import { Callbacks } from "./oauth";
 import { digest, Store } from "./store";
 
+const searchLimit = 10;
+
 export class ProxyRuntime {
   projects = new Set<string>();
   activity: string[] = [];
@@ -123,9 +125,8 @@ export class ProxyRuntime {
         r.scope || (!disabled.includes(r.server.name) && !rows.some((p) => p.scope && p.server.name === r.server.name)),
     );
   }
-  async session(scope: string, taken: Set<string>) {
-    const result: AgentToolDefinition[] = [];
-    const instructions: string[] = [];
+  // Waits up to 3 s for the effective servers to list their tools.
+  async ready(scope: string) {
     const rows = this.effective(scope);
     let timer: NodeJS.Timeout | number | undefined;
     try {
@@ -138,6 +139,100 @@ export class ProxyRuntime {
     } finally {
       clearTimeout(timer);
     }
+    return rows;
+  }
+  async invoke(scope: string, c: Connection, tool: string, args: unknown, signal: AbortSignal) {
+    try {
+      const response = await c.client!.callTool({ name: tool, arguments: args as Record<string, unknown> }, undefined, {
+        signal,
+      });
+      this.log(scope, c.d.name, tool + (response.isError ? " failed" : " succeeded"));
+      return {
+        text: JSON.stringify(response.content),
+        structuredContent: response.structuredContent,
+        isError: !!response.isError,
+      };
+    } catch (error) {
+      c.checkAuthentication(error);
+      this.log(scope, c.d.name, tool + " failed");
+      return { isError: true, text: "MCP call failed or cancelled." };
+    }
+  }
+  // Resolved on every call so servers connected after the session opened are usable.
+  available(scope: string) {
+    // Discovery can yield while permissions change. Recheck before listing or invoking.
+    const rows = this.effective(scope);
+    return rows.flatMap((r) => {
+      const c = this.connections.get(r.id);
+      if (!r.trusted || r.disabled || !c?.client) return [];
+      return c.tools
+        .filter((t) => !r.server.disabledTools.includes(t.name))
+        .map((tool) => ({ name: toolName(r.server.name, tool.name), mcp: r.server.name, tool, c }));
+    });
+  }
+  toolMode() {
+    try {
+      return this.store.load("").toolMode ?? "all";
+    } catch {
+      return "all";
+    }
+  }
+  search(scope: string, taken: Set<string>) {
+    const guidance = this.effective(scope).flatMap((r) =>
+      r.trusted && !r.disabled && r.server.instructions ? ["MCP " + r.server.name + ": " + r.server.instructions] : [],
+    );
+    const tools: AgentToolDefinition[] = [
+      {
+        name: "mcp_search",
+        description: [
+          "Find tools of the connected MCP servers by keyword. Returns up to " +
+            searchLimit +
+            " matches with name, MCP, description and input schema. Run one with mcp_call.",
+          ...guidance,
+        ].join("\n"),
+        input: z.object({
+          query: z.string().describe("Keywords matched against tool names, MCP IDs and descriptions."),
+        }),
+        execute: async (input) => {
+          const terms = (input as { query: string }).query.toLowerCase().split(/\W+/).filter(Boolean);
+          await this.ready(scope);
+          const matches = this.available(scope)
+            .map((m) => {
+              const text = [m.name, m.mcp, m.tool.description ?? ""].join(" ").toLowerCase();
+              return { m, score: terms.filter((t) => text.includes(t)).length };
+            })
+            .filter((x) => x.score || !terms.length)
+            .sort((a, b) => b.score - a.score)
+            .slice(0, searchLimit)
+            .map(({ m }) => ({
+              name: m.name,
+              mcp: m.mcp,
+              description: m.tool.description ?? "",
+              inputSchema: m.tool.inputSchema,
+            }));
+          return { text: matches.length ? JSON.stringify(matches) : "No matching MCP tools." };
+        },
+      },
+      {
+        name: "mcp_call",
+        description: "Call an MCP tool by the name mcp_search returned.",
+        input: z.object({ name: z.string(), arguments: z.record(z.string(), z.unknown()).default({}) }),
+        execute: async (input, { signal }) => {
+          const { name, arguments: args } = input as { name: string; arguments: Record<string, unknown> };
+          await this.ready(scope);
+          const m = this.available(scope).find((m) => m.name === name);
+          if (!m) return { isError: true, text: "MCP tool unavailable. Search again." };
+          return this.invoke(scope, m.c, m.tool.name, args, signal);
+        },
+      },
+    ];
+    return { tools: tools.filter((t) => !taken.has(t.name)), instructions: [] };
+  }
+  async session(scope: string, taken: Set<string>) {
+    if (this.toolMode() === "search") return this.search(scope, taken);
+    const result: AgentToolDefinition[] = [];
+    const instructions: string[] = [];
+    const rows = await this.ready(scope);
     for (const row of rows) {
       const d = row.server;
       const endpoint = this.connections.get(row.id)?.d;
@@ -176,23 +271,7 @@ export class ProxyRuntime {
               !c.tools.some((t) => t.name === tool.name)
             )
               return { isError: true, text: "MCP tool unavailable. Refresh the session." };
-            try {
-              const response = await c.client.callTool(
-                { name: tool.name, arguments: args as Record<string, unknown> },
-                undefined,
-                { signal },
-              );
-              this.log(scope, d.name, tool.name + (response.isError ? " failed" : " succeeded"));
-              return {
-                text: JSON.stringify(response.content),
-                structuredContent: response.structuredContent,
-                isError: !!response.isError,
-              };
-            } catch (error) {
-              c.checkAuthentication(error);
-              this.log(scope, d.name, tool.name + " failed");
-              return { isError: true, text: "MCP call failed or cancelled." };
-            }
+            return this.invoke(scope, c, tool.name, args, signal);
           },
         });
       }
