@@ -120,6 +120,15 @@ export class Login implements OAuthClientProvider {
         res.writeHead(400).end("Invalid callback");
       }
     }));
+    // Registration is the only JSON POST that auth() makes, so its status tells a refusal from other failures.
+    let refused: string | undefined;
+    const fetchFn: typeof fetch = async (input, init) => {
+      const response = await fetch(input, init);
+      const json = new Headers(init?.headers).get("content-type")?.startsWith("application/json");
+      if (init?.method === "POST" && json && (response.status === 401 || response.status === 403))
+        refused = new URL(input instanceof Request ? input.url : input).hostname;
+      return response;
+    };
     try {
       await new Promise<void>((resolve, reject) => {
         listener.once("error", reject);
@@ -136,7 +145,7 @@ export class Login implements OAuthClientProvider {
         done(false);
       }, 300000);
       // Configured scopes win over the scopes a server advertises.
-      await auth(this, { serverUrl, scope: this.scope });
+      await auth(this, { serverUrl, fetchFn, scope: this.scope });
       if (!this.url) throw Error();
       return this.url;
     } catch (error) {
@@ -145,6 +154,13 @@ export class Login implements OAuthClientProvider {
         throw Error("OAuth callback port in use. Finish the other sign-in or choose another registered port.");
       if (error instanceof Error && error.message.includes("does not support dynamic client registration"))
         throw Error("This provider requires a registered app. Edit this MCP and select Browser OAuth → Manual client.");
+      if (refused)
+        throw Error(
+          refused +
+            " only allows approved apps to sign in. Without an app of your own registered with " +
+            refused +
+            " (Edit this MCP → Browser OAuth → Manual client), this server can't be used through the proxy.",
+        );
       throw Error("OAuth discovery or client registration failed");
     }
   }
