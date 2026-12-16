@@ -273,7 +273,7 @@ it("cancels a waiting sign-in, closes its loopback listener and says when nothin
     name: "acme-docs",
     callback: redirect + "?code=ok&state=" + url.searchParams.get("state"),
   });
-  expect(late).toEqual({ isError: true, text: "Sign-in failed: Invalid or expired callback URL" });
+  expect(late).toEqual({ isError: true, text: "Sign-in failed: This sign-in expired or was cancelled. Start a new sign-in." });
 
   // The card's Cancel button uses the same RPC, and a new sign-in clears the cancelled state.
   await call(tools, "mcp_proxy_sign_in", { name: "acme-docs" });
@@ -481,7 +481,7 @@ describe("pending sign-ins for an attention consumer", () => {
         id,
         callback: finish(url, "ok").replace("state=", "state=x"),
       }),
-    ).rejects.toThrow("Invalid or expired callback URL");
+    ).rejects.toThrow("That callback belongs to another sign-in.");
     expect(await ok.rpc(signInLink, { id, callback: "  " + finish(url) + "\n" })).toEqual({});
     await expect.poll(async () => (await ok.status()).status).toBe("Connected");
     await expect.poll(() => ok.inbox.last(), { timeout: 5000 }).toEqual([]);
