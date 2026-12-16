@@ -1,5 +1,5 @@
-import { afterEach, expect, it } from "vitest";
-import { mkdtempSync, rmSync } from "node:fs";
+import { afterEach, describe, expect, it } from "vitest";
+import { mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createServer } from "node:http";
@@ -8,8 +8,10 @@ import { StreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/
 import type { AgentToolDefinition, PluginServerContext } from "@getpaseo/plugin/server";
 import { z } from "zod";
 import { Store } from "./store";
-import { change, read } from "../shared/contracts";
+import { cancelSignIn, change, read, signInLink } from "../shared/contracts";
 import { loopback } from "./tools";
+import { pluginCaller, type CallPlugin, type InvokePluginRpc } from "./call-plugin/index";
+import type { AttentionItem } from "./call-plugin/attention";
 
 const cleanup: Array<() => unknown> = [];
 afterEach(async () => {
@@ -27,7 +29,7 @@ async function listen(server: ReturnType<typeof createServer>) {
   return "http://127.0.0.1:" + address.port;
 }
 // An MCP behind browser OAuth with dynamic client registration.
-async function oauthMcp() {
+async function oauthMcp({ token = "token", refuse = false } = {}) {
   const mcp = new McpServer({ name: "acme-docs", version: "1" });
   mcp.registerTool("lookup", { inputSchema: { word: z.string() } }, ({ word }) => ({
     content: [{ type: "text", text: "found " + word }],
@@ -38,7 +40,7 @@ async function oauthMcp() {
   let origin = "";
   origin = await listen(
     createServer(async (req, res) => {
-      if (req.headers.authorization === "Bearer token") return http.handleRequest(req, res);
+      if (req.headers.authorization === "Bearer " + token) return http.handleRequest(req, res);
       res.setHeader("content-type", "application/json");
       let body = "";
       for await (const part of req) body += part;
@@ -56,13 +58,43 @@ async function oauthMcp() {
           }),
         );
       else if (req.url === "/register") res.end(JSON.stringify({ ...JSON.parse(body), client_id: "client" }));
-      else if (req.url === "/token") res.end(JSON.stringify({ access_token: "token", token_type: "Bearer" }));
+      else if (req.url === "/token")
+        refuse
+          ? res.writeHead(400).end(JSON.stringify({ error: "invalid_grant" }))
+          : res.end(JSON.stringify({ access_token: token, token_type: "Bearer" }));
       else res.writeHead(401, { "www-authenticate": "Bearer" }).end();
     }),
   );
   return origin;
 }
-function plugin() {
+// An attention consumer: records every set it is sent. "absent" answers like a host without it.
+function consumer(kind: "present" | "absent" = "present") {
+  const sets: Array<{ source: string; ttlMs: number; items: AttentionItem[] }> = [];
+  const invoke: InvokePluginRpc = async (plugin, method, input) => {
+    if (kind === "absent") throw Error("Plugin is not available: " + plugin);
+    expect([plugin, method]).toEqual(["follow-up", "follow.attention-set"]);
+    sets.push(structuredClone(input) as (typeof sets)[number]);
+    return {
+      accepted: (input as { items: unknown[] }).items.length,
+      expiresAt: "2026-01-01T00:15:00Z",
+    };
+  };
+  const timers: Array<{ ms: number; run: () => void; done: boolean }> = [];
+  const setTimer = (run: () => void, ms: number) => {
+    const t = { ms, run, done: false };
+    timers.push(t);
+    return { cancel: () => void (t.done = true) };
+  };
+  const call: CallPlugin = pluginCaller(invoke);
+  return {
+    sets,
+    call,
+    setTimer,
+    live: () => timers.filter((t) => !t.done),
+    last: () => sets.at(-1)?.items,
+  };
+}
+function plugin(deps: { call?: CallPlugin; setTimer?: (run: () => void, ms: number) => { cancel(): void } } = {}) {
   const dir = mkdtempSync(join(tmpdir(), "tools-"));
   cleanup.push(() => rmSync(dir, { recursive: true, force: true }));
   const store = new Store(dir);
@@ -73,14 +105,17 @@ function plugin() {
     process.env.PASEO_HOME = dir;
     try {
       cleanup.push(
-        contribute({
-          handle(contract: unknown, fn: Function) {
-            handlers.set(contract, fn);
-          },
-          addHook(name: string, fn: Function) {
-            hooks.set(name, fn);
-          },
-        } as unknown as PluginServerContext),
+        contribute(
+          {
+            handle(contract: unknown, fn: Function) {
+              handlers.set(contract, fn);
+            },
+            addHook(name: string, fn: Function) {
+              hooks.set(name, fn);
+            },
+          } as unknown as PluginServerContext,
+          { call: deps.call ?? consumer("absent").call, setTimer: deps.setTimer },
+        ),
       );
     } finally {
       if (previous === undefined) delete process.env.PASEO_HOME;
@@ -93,14 +128,15 @@ function plugin() {
     };
     const agent = { id: "agent-1234567", title: "Docs helper", workspaceId: null, cwd: "/example/app" };
     const ctx = { paseo, agent, signal: new AbortController().signal };
+    const as = (id: string) => ({ ...ctx, agent: { ...agent, id } });
     async function open(extra: Record<string, unknown> = {}) {
       const request = { cwd: agent.cwd, workspaceId: null, purpose: "interactive", tools: [], ...extra };
       const result = await hooks.get("agent.open.before")!({ request }, ctx);
       return (result?.tools ?? []) as AgentToolDefinition[];
     }
-    async function call(tools: AgentToolDefinition[], name: string, input: unknown) {
+    async function call(tools: AgentToolDefinition[], name: string, input: unknown, by = agent.id) {
       const tool = tools.find((t) => t.name === name)!;
-      return tool.execute(tool.input.parse(input), ctx as never);
+      return tool.execute(tool.input.parse(input), as(by) as never);
     }
     const rpc = (contract: unknown, input: unknown) => handlers.get(contract)!(input, ctx);
     const turnEnd = () => hooks.get("agent.turn.after")!({ agent, turnId: "turn" }, ctx);
@@ -312,4 +348,196 @@ it("asks for a pasted callback only when the redirect is loopback", () => {
   expect(loopback(signIn("http://localhost:43127/callback"))).toBe(true);
   expect(loopback(signIn("https://dev-box.example.ts.net/mcp-callback"))).toBe(false);
   expect(loopback("https://auth.example.com/authorize")).toBe(false);
+});
+
+describe("pending sign-ins for an attention consumer", () => {
+  async function setup(fixture: Parameters<typeof oauthMcp>[0] = {}, kind: "present" | "absent" = "present") {
+    const inbox = consumer(kind);
+    const p = await plugin(inbox);
+    p.store.write("", { servers: [], disabled: [], agentTools: true });
+    const target = await oauthMcp(fixture);
+    const tools = await p.open();
+    await p.call(tools, "mcp_proxy_save", {
+      server: {
+        name: "acme-docs",
+        displayName: "Acme Docs",
+        transport: "http",
+        target,
+        auth: "oauth",
+      },
+    });
+    const status = async () => (await p.rpc(read, { scope: "" })).rows[0];
+    return { ...p, inbox, target, tools, status };
+  }
+  const finish = (url: string, code = "ok") => {
+    const u = new URL(url);
+    return u.searchParams.get("redirect_uri") + "?code=" + code + "&state=" + u.searchParams.get("state");
+  };
+
+  it("sends one item per MCP naming the latest asker, and clears it once connected", async () => {
+    const { inbox, tools, call, rpc, status } = await setup();
+    expect(inbox.sets).toEqual([]);
+    await call(tools, "mcp_proxy_sign_in", { name: "acme-docs" }, "agent-one");
+    await expect.poll(() => inbox.sets.length).toBe(1);
+    const id = (await status()).id;
+    expect(inbox.sets[0]).toEqual({
+      source: "paseo-mcp-proxy",
+      ttlMs: 900_000,
+      items: [
+        {
+          key: "sign-in:acme-docs",
+          agentId: "agent-one",
+          title: "Sign in to Acme Docs",
+          detail: "Agents get its tools once you sign in.",
+          severity: "warning",
+          action: {
+            label: "Sign in",
+            plugin: "paseo-mcp-proxy",
+            rpc: "mcp-proxy.sign-in-link",
+            input: { id },
+            opens: "link",
+            dismissRpc: "mcp-proxy.cancel-sign-in",
+            // The fixture redirects to loopback, which the browser may not reach.
+            field: {
+              name: "callback",
+              label: "Paste the address the browser shows",
+              placeholder: "Paste the address from the sign-in page",
+              secret: true,
+              submitLabel: "Finish",
+            },
+          },
+        },
+      ],
+    });
+    await call(tools, "mcp_proxy_sign_in", { name: "acme-docs" }, "agent-two");
+    await expect.poll(() => inbox.last()?.map((i) => i.agentId)).toEqual(["agent-two"]);
+
+    // The row's button mints a fresh link on every press.
+    const first = (await rpc(signInLink, { id })).url!;
+    const second = (await rpc(signInLink, { id })).url!;
+    expect(new URL(second).searchParams.get("state")).not.toBe(new URL(first).searchParams.get("state"));
+    expect((await status()).signIn).toBe(second);
+    expect(await (await fetch(finish(second))).text()).toContain("Connected");
+    await expect.poll(async () => (await status()).status).toBe("Connected");
+    await expect.poll(() => inbox.last(), { timeout: 5000 }).toEqual([]);
+    expect(inbox.live()).toEqual([]);
+  }, 10_000);
+
+  it("runs the resend timer only while a sign-in waits", async () => {
+    const { inbox, tools, call, rpc, status } = await setup();
+    // Idle: several reconcile ticks, no call and no timer.
+    await new Promise((resolve) => setTimeout(resolve, 3500));
+    expect(inbox.sets).toEqual([]);
+    expect(inbox.live()).toEqual([]);
+    await call(tools, "mcp_proxy_sign_in", { name: "acme-docs" });
+    await expect.poll(() => inbox.live().map((t) => t.ms)).toEqual([450_000]);
+    const sent = inbox.sets.length;
+    const [due] = inbox.live();
+    due.done = true;
+    due.run();
+    await expect.poll(() => inbox.sets.length).toBe(sent + 1);
+    await rpc(cancelSignIn, { id: (await status()).id });
+    expect(inbox.last()).toEqual([]);
+    expect(inbox.live()).toEqual([]);
+  }, 10_000);
+
+  it("clears the item when the agent cancels, and when the row is removed", async () => {
+    const { inbox, tools, call, rpc, status } = await setup();
+    await call(tools, "mcp_proxy_sign_in", { name: "acme-docs" });
+    await expect.poll(() => inbox.last()?.length).toBe(1);
+    expect(
+      await call(tools, "mcp_proxy_change", {
+        name: "acme-docs",
+        action: "cancel",
+      }),
+    ).toEqual({
+      text: "Cancelled the sign-in to acme-docs. Status: Sign in required.",
+    });
+    expect(inbox.last()).toEqual([]);
+
+    await call(tools, "mcp_proxy_sign_in", { name: "acme-docs" });
+    await expect.poll(() => inbox.last()?.length).toBe(1);
+    const row = await status();
+    const redirect = new URL(row.signIn!).searchParams.get("redirect_uri")!;
+    expect(await rpc(cancelSignIn, { id: row.id })).toEqual({
+      cancelled: true,
+    });
+    expect(inbox.last()).toEqual([]);
+    expect(await status()).toMatchObject({
+      status: "Sign in required",
+      signInCancelled: true,
+    });
+    await expect(fetch(redirect)).rejects.toThrow();
+    // Removing a row whose link already expired still clears it.
+    expect(await rpc(cancelSignIn, { id: row.id })).toEqual({
+      cancelled: false,
+    });
+  });
+
+  it("finishes from a pasted address, and says plainly when the provider refuses", async () => {
+    const ok = await setup();
+    await ok.call(ok.tools, "mcp_proxy_sign_in", { name: "acme-docs" });
+    const id = (await ok.status()).id;
+    const url = (await ok.rpc(signInLink, { id })).url!;
+    await expect(
+      ok.rpc(signInLink, {
+        id,
+        callback: finish(url, "ok").replace("state=", "state=x"),
+      }),
+    ).rejects.toThrow("That callback belongs to another sign-in.");
+    expect(await ok.rpc(signInLink, { id, callback: "  " + finish(url) + "\n" })).toEqual({});
+    await expect.poll(async () => (await ok.status()).status).toBe("Connected");
+    await expect.poll(() => ok.inbox.last(), { timeout: 5000 }).toEqual([]);
+
+    const refused = await setup({ refuse: true });
+    await refused.call(refused.tools, "mcp_proxy_sign_in", {
+      name: "acme-docs",
+    });
+    const rid = (await refused.status()).id;
+    await fetch(finish((await refused.status()).signIn!));
+    await expect
+      .poll(() => refused.inbox.last()?.[0]?.detail, { timeout: 5000 })
+      .toBe("Sign-in failed: the provider did not accept it. Press Sign in to try again.");
+    expect(refused.inbox.last()?.[0]?.action?.rpc).toBe("mcp-proxy.sign-in-link");
+    // Retry: a fresh link clears the failure.
+    await refused.rpc(signInLink, { id: rid });
+    await expect.poll(() => refused.inbox.last()?.[0]?.detail).toBe("Agents get its tools once you sign in.");
+  }, 15_000);
+
+  it("never sends a token, code, state, verifier or link", async () => {
+    const SENTINEL = "sentinel-7f3a9c";
+    const { inbox, tools, call, rpc, status, dir } = await setup({
+      token: SENTINEL,
+    });
+    await call(tools, "mcp_proxy_sign_in", { name: "acme-docs" });
+    const id = (await status()).id;
+    const links = [(await status()).signIn!, (await rpc(signInLink, { id })).url!];
+    await rpc(signInLink, { id, callback: finish(links[1], SENTINEL) });
+    await expect.poll(async () => (await status()).status).toBe("Connected");
+    await expect.poll(() => inbox.last(), { timeout: 5000 }).toEqual([]);
+    const secrets = readFileSync(join(dir, "plugin-data/lerenn/paseo-mcp-proxy/private.json"), "utf8");
+    expect(secrets).toContain(SENTINEL);
+    const sent = JSON.stringify(inbox.sets);
+    expect(inbox.sets.length).toBeGreaterThan(1);
+    expect(sent).not.toContain(SENTINEL);
+    for (const link of links) {
+      const u = new URL(link);
+      for (const value of [link, u.searchParams.get("state")!, u.searchParams.get("code_challenge")!])
+        expect(sent).not.toContain(value);
+    }
+  }, 10_000);
+
+  it("does nothing without a consumer, and the chat card still works", async () => {
+    const { inbox, tools, call, cards, turnEnd, status } = await setup({}, "absent");
+    const started = await call(tools, "mcp_proxy_sign_in", {
+      name: "acme-docs",
+    });
+    expect(started.isError).toBeFalsy();
+    await turnEnd();
+    expect(cards).toHaveLength(1);
+    await fetch(finish((cards[0] as { item: { data: { url: string } } }).item.data.url));
+    await expect.poll(async () => (await status()).status).toBe("Connected");
+    expect(inbox.sets).toEqual([]);
+    await expect.poll(() => inbox.live(), { timeout: 5000 }).toEqual([]);
+  }, 10_000);
 });

@@ -119,6 +119,8 @@ Set `"agentTools": true` in the global config.json to let agents manage MCPs fro
 - `mcp_proxy_sign_in` starts a browser sign-in and, when the turn ends, puts a card in the agent's chat. The card has a button that opens the sign-in page, and shows **Connected** with the tool count when sign-in completes. **Cancel** stops a waiting sign-in and closes its callback listener. If the link expires, **New link** starts again; after a cancel, **Sign in again** does.
 - `mcp_proxy_finish_sign_in` finishes a sign-in with the callback URL from the browser, when the browser cannot reach the daemon.
 
+While a sign-in an agent started is waiting, MCP Proxy also offers it to an attention plugin, if one is installed that serves `follow.attention-set`: one item per MCP, naming the agent that asked last. Its button opens a fresh sign-in link on every press (`mcp-proxy.sign-in-link`), takes the pasted callback address when the redirect is loopback, and removing the item cancels the sign-in (`mcp-proxy.cancel-sign-in`). The item holds only the MCP ID and plain words, and clears once the MCP is connected. Without such a plugin nothing changes.
+
 Agents change MCPs through the same checks as the MCP Proxy screen, and each change appears in **Activity** with the agent's name. Agents can add local commands to the global config, which run with daemon privileges, so enable this only for agents you trust with the daemon. Agents cannot trust project definitions. Background agents and providers without attached tools get no agent tools.
 
 ## Environment variables
