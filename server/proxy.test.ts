@@ -2,7 +2,7 @@ import { afterEach, expect, it } from "vitest";
 import { writeFileSync, symlinkSync, mkdtempSync, rmSync, readFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { createServer } from "node:http";
+import { createServer, get } from "node:http";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { SSEServerTransport } from "@modelcontextprotocol/sdk/server/sse.js";
 import { StreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/streamableHttp.js";
@@ -316,6 +316,13 @@ it("routes concurrent sign-ins through a configured external callback", async ()
   expect(urls.map((u) => u.searchParams.get("client_id"))).toEqual(["client", "fixed"]);
   expect(registered).toEqual([[external]]);
   expect((await fetch(external + "?code=ok&state=wrong")).status).toBe(400);
+  await new Promise<void>((resolve, reject) => {
+    get({ host: "127.0.0.1", port, path: "//[" }, (response) => {
+      response.resume();
+      if (response.statusCode === 400) resolve();
+      else reject(Error("Expected malformed callback to return 400"));
+    }).on("error", reject);
+  });
   // Only the callback path answers, even while sign-ins are pending.
   for (const path of ["/other", "/mcp-callback", "/favicon.ico"])
     expect(

@@ -16,14 +16,14 @@ export class Callbacks {
     if (this.listener && this.listener.key !== key) throw Error("OAuth callback settings changed. Retry sign-in.");
     if (!this.listener) {
       const server = createServer(async (req, res) => {
-        const url = new URL(c.url);
-        const request = new URL(req.url ?? "/", url);
-        res.setHeader("connection", "close");
-        // Answer only the callback path, so nothing else is exposed through the proxy.
-        if (request.pathname !== (c.path ?? url.pathname)) return void res.writeHead(404).end();
-        url.search = request.search;
-        const finish = this.pending.get(url.searchParams.get("state") ?? "");
         try {
+          const url = new URL(c.url);
+          const request = new URL(req.url ?? "/", url);
+          res.setHeader("connection", "close");
+          // Answer only the callback path, so nothing else is exposed through the proxy.
+          if (request.pathname !== (c.path ?? url.pathname)) return void res.writeHead(404).end();
+          url.search = request.search;
+          const finish = this.pending.get(url.searchParams.get("state") ?? "");
           if (!finish) throw Error();
           const ok = await finish(url.href);
           res.end(ok ? "Connected. Return to Paseo." : "Sign-in failed. Retry in Paseo.");
