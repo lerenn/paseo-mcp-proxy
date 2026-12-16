@@ -111,7 +111,7 @@ export default function contribute(
   server.handle(read, async ({ scope, overview }, { paseo }) => {
     await discover(paseo);
     if (scope && !rt.projects.has(scope)) throw Error("Unknown project");
-    return { ...rt.reconcile(scope, overview), projectNames, unnamedKeys };
+    return { ...rt.reconcile(scope, overview), projectNames, unnamedKeys, callback: rt.callbacks.config()?.url };
   });
   function agentsManage(request: { background?: boolean }) {
     if (request.background) return false;

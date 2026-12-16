@@ -2,7 +2,7 @@ import { afterEach, expect, it } from "vitest";
 import { writeFileSync, symlinkSync, mkdtempSync, rmSync, readFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { createServer } from "node:http";
+import { createServer, get } from "node:http";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { SSEServerTransport } from "@modelcontextprotocol/sdk/server/sse.js";
 import { StreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/streamableHttp.js";
@@ -10,7 +10,7 @@ import { z } from "zod";
 import type { AgentToolContext } from "@getpaseo/plugin/server";
 import { Store, digest } from "./store";
 import { ProxyRuntime } from "./proxy";
-import { mcpId, toolName, definition } from "../shared/contracts";
+import { mcpId, toolName, definition, config } from "../shared/contracts";
 import { auth } from "@modelcontextprotocol/sdk/client/auth.js";
 import { Login } from "./oauth";
 
@@ -223,6 +223,8 @@ it.each(["browser", "manual", "registered", "public", "environment"])(
     );
     cleanup.push(() => login.close());
     const url = new URL(await login.begin(origin, () => {}));
+    // A sign-in waits as long as providers keep an authorization code: up to ten minutes (RFC 6749 4.1.2).
+    expect((login as unknown as { timer: { _idleTimeout: number } }).timer._idleTimeout).toBe(600000);
     if (fixed) {
       expect(url.searchParams.get("client_id")).toBe("fixed");
       expect(url.searchParams.get("redirect_uri")).toBe("http://localhost:" + d.oauthClient!.port + "/callback");
@@ -232,11 +234,13 @@ it.each(["browser", "manual", "registered", "public", "environment"])(
     expect((await fetch(callback + "wrong")).status).toBe(400);
     const valid = callback + url.searchParams.get("state");
     if (mode === "manual") {
-      await expect(login.finish(callback + "wrong")).rejects.toThrow("Invalid");
-      await expect(login.finish(valid.replace("127.0.0.1", "example.org"))).rejects.toThrow("Invalid");
+      await expect(login.finish(callback + "wrong")).rejects.toThrow("another sign-in");
+      await expect(login.finish(valid.replace("127.0.0.1", "example.org"))).rejects.toThrow(
+        "isn't this sign-in's callback",
+      );
       expect(await login.finish(valid)).toBe(true);
     } else expect(await (await fetch(valid)).text()).toContain("Connected");
-    await expect(login.finish(valid)).rejects.toThrow("Invalid");
+    await expect(login.finish(valid)).rejects.toThrow("expired or was cancelled");
     expect(login.tokens()?.refresh_token).toBe("refresh");
     expect(challenge).toBe(url.searchParams.get("code_challenge"));
     expect(await auth(login, { serverUrl: origin })).toBe("AUTHORIZED");
@@ -256,6 +260,87 @@ it.each(["browser", "manual", "registered", "public", "environment"])(
     expect(rt.attentionCount()).toBe(1);
   },
 );
+it("routes concurrent sign-ins through a configured external callback", async () => {
+  const { store, rt } = setup();
+  const registered: string[][] = [];
+  let origin = "";
+  origin = await listen(
+    createServer(async (req, res) => {
+      res.setHeader("content-type", "application/json");
+      let body = "";
+      for await (const part of req) body += part;
+      if (req.url?.includes("oauth-protected-resource"))
+        res.end(JSON.stringify({ resource: origin, authorization_servers: [origin] }));
+      else if (req.url?.includes("well-known"))
+        res.end(
+          JSON.stringify({
+            issuer: origin,
+            authorization_endpoint: origin + "/authorize",
+            token_endpoint: origin + "/token",
+            registration_endpoint: origin + "/register",
+            response_types_supported: ["code"],
+            code_challenge_methods_supported: ["S256"],
+          }),
+        );
+      else if (req.url === "/register") {
+        registered.push(JSON.parse(body).redirect_uris);
+        res.end(JSON.stringify({ ...JSON.parse(body), client_id: "client" }));
+      } else if (req.url === "/token") res.end(JSON.stringify({ access_token: "token", token_type: "Bearer" }));
+      else res.writeHead(401, { "www-authenticate": "Bearer" }).end();
+    }),
+  );
+  const temp = createServer();
+  const port = Number(new URL(await listen(temp)).port);
+  await new Promise<void>((resolve) => temp.close(() => resolve()));
+  // Stands in for a reverse proxy that strips its path prefix.
+  const external =
+    (await listen(
+      createServer(async (req, res) => {
+        const response = await fetch("http://127.0.0.1:" + port + "/" + new URL(req.url!, origin).search);
+        res.writeHead(response.status).end(await response.text());
+      }),
+    )) + "/mcp-callback";
+  const servers = [
+    definition.parse({ name: "one", transport: "http", target: origin, auth: "oauth" }),
+    definition.parse({
+      name: "two",
+      transport: "http",
+      target: origin,
+      auth: "oauth",
+      oauthClient: { id: "fixed", port: 43127 },
+    }),
+  ];
+  const oauthCallback = config.parse({ oauthCallback: { url: external, port, path: "/" } }).oauthCallback;
+  expect(oauthCallback).toEqual({ url: external, host: "127.0.0.1", port, path: "/" });
+  store.write("", { servers, disabled: [], oauthCallback });
+  rt.reconcile("");
+  const connections = servers.map((s) => rt.connections.get(digest("", s))!);
+  const urls = (await Promise.all(connections.map((c) => c.signIn()))).map((u) => new URL(u));
+  expect(urls.map((u) => u.searchParams.get("redirect_uri"))).toEqual([external, external]);
+  expect(urls.map((u) => u.searchParams.get("client_id"))).toEqual(["client", "fixed"]);
+  expect(registered).toEqual([[external]]);
+  expect((await fetch(external + "?code=ok&state=wrong")).status).toBe(400);
+  await new Promise<void>((resolve, reject) => {
+    get({ host: "127.0.0.1", port, path: "//[" }, (response) => {
+      response.resume();
+      if (response.statusCode === 400) resolve();
+      else reject(Error("Expected malformed callback to return 400"));
+    }).on("error", reject);
+  });
+  // Only the callback path answers, even while sign-ins are pending.
+  for (const path of ["/other", "/mcp-callback", "/favicon.ico"])
+    expect(
+      (await fetch("http://127.0.0.1:" + port + path + "?code=ok&state=" + urls[0].searchParams.get("state"))).status,
+    ).toBe(404);
+  for (const u of urls)
+    expect(await (await fetch(external + "?code=ok&state=" + u.searchParams.get("state"))).text()).toContain(
+      "Connected",
+    );
+  await expect(fetch("http://127.0.0.1:" + port + "/")).rejects.toThrow();
+  await expect(
+    connections[0].finishSignIn(external + "?code=ok&state=" + urls[0].searchParams.get("state")),
+  ).rejects.toThrow("expired");
+});
 it("generates valid and distinct Paseo names", () => {
   expect(toolName("linear", "list_issues")).toBe("linear_list_issues");
   expect(toolName("9-server", "A.B".repeat(50))).toMatch(/^[a-z][a-z0-9_]{0,63}$/);

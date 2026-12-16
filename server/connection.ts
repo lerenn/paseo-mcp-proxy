@@ -6,7 +6,7 @@ import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js"
 import { ToolListChangedNotificationSchema, type Tool } from "@modelcontextprotocol/sdk/types.js";
 import type { Definition } from "../shared/contracts";
 import type { Secret } from "./store";
-import { Login, SignInRequired } from "./oauth";
+import { Login, SignInRequired, type Callbacks } from "./oauth";
 
 export class Connection {
   client?: Client;
@@ -43,8 +43,9 @@ export class Connection {
     readonly fingerprint = "",
     private environmentKey?: string,
     environmentSecret?: string,
+    callbacks?: Callbacks,
   ) {
-    this.login = new Login(secret, persist, this.d.oauthClient, environmentSecret);
+    this.login = new Login(secret, persist, this.d.oauthClient, environmentSecret, callbacks);
   }
   private transport(transport: Definition["transport"]) {
     const { target, auth, header, args } = this.d;
