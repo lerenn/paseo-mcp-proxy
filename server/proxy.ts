@@ -158,7 +158,9 @@ export class ProxyRuntime {
     }
   }
   // Resolved on every call so servers connected after the session opened are usable.
-  available(rows: Row[]) {
+  available(scope: string) {
+    // Discovery can yield while permissions change. Recheck before listing or invoking.
+    const rows = this.effective(scope);
     return rows.flatMap((r) => {
       const c = this.connections.get(r.id);
       if (!r.trusted || r.disabled || !c?.client) return [];
@@ -192,7 +194,8 @@ export class ProxyRuntime {
         }),
         execute: async (input) => {
           const terms = (input as { query: string }).query.toLowerCase().split(/\W+/).filter(Boolean);
-          const matches = this.available(await this.ready(scope))
+          await this.ready(scope);
+          const matches = this.available(scope)
             .map((m) => {
               const text = [m.name, m.mcp, m.tool.description ?? ""].join(" ").toLowerCase();
               return { m, score: terms.filter((t) => text.includes(t)).length };
@@ -215,7 +218,8 @@ export class ProxyRuntime {
         input: z.object({ name: z.string(), arguments: z.record(z.string(), z.unknown()).default({}) }),
         execute: async (input, { signal }) => {
           const { name, arguments: args } = input as { name: string; arguments: Record<string, unknown> };
-          const m = this.available(await this.ready(scope)).find((m) => m.name === name);
+          await this.ready(scope);
+          const m = this.available(scope).find((m) => m.name === name);
           if (!m) return { isError: true, text: "MCP tool unavailable. Search again." };
           return this.invoke(scope, m.c, m.tool.name, args, signal, via);
         },

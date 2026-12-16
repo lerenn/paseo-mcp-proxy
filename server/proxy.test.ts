@@ -553,7 +553,9 @@ it("searches and calls tools in search mode, including servers connected after t
   expect(reopened.instructions).toEqual([]);
   expect(reopened.tools.map((t) => t.name)).toEqual(["mcp_search"]);
   expect(reopened.tools[0].description).toContain("MCP acme: Use for words.");
+  const pending = call.execute({ name: "acme_reverse", arguments: { word: "abc" } }, context);
   store.write("", { servers: [{ ...d, disabledTools: ["reverse"] }], disabled: [], toolMode: "search" });
+  expect((await pending).isError).toBe(true);
   expect((await call.execute({ name: "acme_reverse", arguments: { word: "abc" } }, context)).isError).toBe(true);
   store.write(scope, { servers: [], disabled: ["acme"] });
   expect((await call.execute({ name: "acme_echo", arguments: { word: "hi" } }, context)).isError).toBe(true);
