@@ -5,6 +5,7 @@ import type { CallToolResult } from "@modelcontextprotocol/sdk/types.js";
 import { toolPrefix, toolName, type Row } from "../shared/contracts";
 import { EnvironmentError } from "./environment";
 import { Connection } from "./connection";
+import { Callbacks } from "./oauth";
 import { digest, Store } from "./store";
 
 const searchLimit = 10;
@@ -13,6 +14,11 @@ export class ProxyRuntime {
   projects = new Set<string>();
   activity: string[] = [];
   connections = new Map<string, Connection>();
+  callbacks = new Callbacks(() => {
+    try {
+      return this.store.load("").oauthCallback;
+    } catch {}
+  });
   // The upstream result behind each agent tool result, for clients that speak MCP themselves.
   upstream = new WeakMap<object, CallToolResult>();
   constructor(readonly store: Store) {
@@ -67,6 +73,7 @@ export class ProxyRuntime {
                   fingerprint,
                   resolved.key ?? this.store.apiKey(root, server, resolved.server),
                   resolved.clientSecret ?? this.store.clientSecret(root, server, resolved.server),
+                  this.callbacks,
                 );
                 this.connections.set(id, connection);
               }

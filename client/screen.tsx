@@ -1038,9 +1038,9 @@ export function McpProxyScreen({ theme, layout, host, navigation }: PluginScreen
                             )}
                           </View>
                         )}
-                      {!d.oauthClient?.redirectUri && field("Callback port", port, setPort)}
+                      {!data?.callback && !d.oauthClient?.redirectUri && field("Callback port", port, setPort)}
                       {label("Register this redirect URL with your provider")}
-                      {label(d.oauthClient?.redirectUri ?? callbackUrl(Number(port)), true)}
+                      {label(d.oauthClient?.redirectUri ?? data?.callback ?? callbackUrl(Number(port)), true)}
                     </>
                   )}
                   {label("Save, then choose a browser from Sign in.")}
