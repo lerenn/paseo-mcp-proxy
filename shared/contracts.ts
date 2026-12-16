@@ -96,7 +96,12 @@ export function validUrl(s: string) {
 }
 export type Definition = z.infer<typeof definition>;
 export const config = z
-  .strictObject({ servers: z.array(definition).default([]), disabled: z.array(name).default([]) })
+  .strictObject({
+    servers: z.array(definition).default([]),
+    disabled: z.array(name).default([]),
+    // Global only: "search" gives agents mcp_search and mcp_call instead of every MCP tool.
+    toolMode: z.enum(["all", "search"]).optional(),
+  })
   .refine((v) => new Set(v.servers.map((s) => s.name)).size === v.servers.length);
 const row = z.object({
   server: definition,

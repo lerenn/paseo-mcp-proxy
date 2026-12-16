@@ -78,6 +78,15 @@ Paseo attaches tools when opening an interactive session. Discovery gets up to t
 
 Tools use names like `docs_search`. Names outside Paseo's allowed format are normalized with a hash suffix. Existing session tool names take priority. Unsupported JSON schemas fall back to an object input validated by the upstream server.
 
+### Search mode
+
+Large MCPs can add hundreds of tool schemas to every session. Set `"toolMode": "search"` in the global config.json to attach two tools instead:
+
+- `mcp_search` takes keywords and returns up to 10 matching tools, best match first, with their name, MCP, description and input schema. Keywords match tool names, MCP IDs and descriptions. Its description carries each MCP's agent instructions, so no separate guidance is added.
+- `mcp_call` takes a tool `name` from `mcp_search` and its `arguments`, with the same rechecks and activity logging as a direct tool.
+
+Both resolve tools when called, so an MCP connected or signed in after the session opened works without reopening it. The default `"all"` attaches every tool as before. Project configuration files ignore `toolMode`.
+
 Run `npm run typecheck` and `npm test` locally. Tests use loopback servers and a child process.
 
 ## Environment variables
