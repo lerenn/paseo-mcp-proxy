@@ -124,14 +124,18 @@ export default function contribute(server: PluginServerContext) {
         const env = store.environment(scope);
         const approval = store.approval(scope, d, env);
         const binding = key || clientSecret !== undefined ? env.resolve(d).server : d;
+        if (prev) {
+          let resolved = prev;
+          try {
+            resolved = env.resolve(prev).server;
+          } catch {}
+          store.replace(scope, prev, d, resolved);
+        }
         config.servers = config.servers.filter((s) => s.name !== name).concat(d);
         store.write(scope, config);
         if (d.oauthClient && !d.oauthClient.secretEnv && clientSecret !== undefined)
           store.setClientSecret(scope, d, clientSecret, binding);
-        if (key && d.auth === "key" && !d.keyEnv) {
-          store.secret(scope, d, binding).key = key;
-          store.persist();
-        }
+        if (key && d.auth === "key" && !d.keyEnv) store.setApiKey(scope, d, key, binding);
         if (scope) store.trust(approval, scope);
         if (id) rt.remove(id);
       } else if (id && prev) {
