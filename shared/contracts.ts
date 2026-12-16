@@ -95,10 +95,20 @@ export function validUrl(s: string) {
   }
 }
 export type Definition = z.infer<typeof definition>;
+// Global only: an external redirect URI in front of a listener on host:port, e.g. behind a reverse proxy.
+export const oauthCallback = z.strictObject({
+  url: z.string().refine(validUrl, "Enter an HTTP(S) callback URL."),
+  host: z.string().trim().min(1).default("127.0.0.1"),
+  port: z.number().int().min(1024).max(65535),
+  // The path the listener receives. Defaults to the path of url; set "/" when a proxy strips its prefix.
+  path: z.string().startsWith("/").optional(),
+});
+export type OAuthCallback = z.infer<typeof oauthCallback>;
 export const config = z
   .strictObject({
     servers: z.array(definition).default([]),
     disabled: z.array(name).default([]),
+    oauthCallback: oauthCallback.optional(),
     // Global config only: gives agents tools to manage MCPs.
     agentTools: z.boolean().optional(),
     // Global only: "search" gives agents mcp_search and mcp_call instead of every MCP tool.
@@ -142,6 +152,7 @@ export const read = defineRpc({
     disabled: z.array(name),
     activity: z.array(z.string()),
     errors: z.array(z.string()),
+    callback: z.string().optional(),
   }),
 });
 export const change = defineRpc({
