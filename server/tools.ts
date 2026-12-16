@@ -77,6 +77,14 @@ function next(r?: Row) {
 export function agentTools(runtime: Runtime, taken: Set<string>, capabilities?: Capabilities) {
   const { rt, store, apply, scopeOf, card } = runtime;
   if (capabilities?.tools === false) return [];
+  // An open session retains its tools after the owner revokes access.
+  function authorized() {
+    try {
+      return store.load("").agentTools === true;
+    } catch {
+      return false;
+    }
+  }
   // Every change goes through the same handler as the MCP Proxy screen, and lands in Activity.
   async function run(
     agent: Agent,
@@ -85,6 +93,7 @@ export function agentTools(runtime: Runtime, taken: Set<string>, capabilities?: 
     work: (scope: string) => Promise<{ text: string; scope: string; name: string; done: string }>,
   ) {
     const scope = await scopeOf(agent, paseo);
+    if (!authorized()) return { isError: true, text: "Agent management is disabled." };
     if (scope === undefined) return { isError: true, text: "Cannot find this agent's workspace." };
     try {
       const { text, scope: where, name, done } = await work(scope);
@@ -107,6 +116,7 @@ export function agentTools(runtime: Runtime, taken: Set<string>, capabilities?: 
       input: z.object({}),
       execute: async (_input, { agent, paseo }) => {
         const scope = await scopeOf(agent, paseo);
+        if (!authorized()) return { isError: true, text: "Agent management is disabled." };
         if (scope === undefined) return { isError: true, text: "Cannot find this agent's workspace." };
         const { rows, errors } = rt.reconcile(scope);
         const result = { mcps: rows.map(describe), errors };
