@@ -111,7 +111,7 @@ export class Login implements OAuthClientProvider {
       this.timer = setTimeout(() => {
         this.close();
         done(false);
-      }, 300000);
+      }, 600000);
       await auth(this, { serverUrl });
       if (!this.url) throw Error();
       return this.url;

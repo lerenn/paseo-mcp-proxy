@@ -223,6 +223,8 @@ it.each(["browser", "manual", "registered", "public", "environment"])(
     );
     cleanup.push(() => login.close());
     const url = new URL(await login.begin(origin, () => {}));
+    // A sign-in waits as long as providers keep an authorization code: up to ten minutes (RFC 6749 4.1.2).
+    expect((login as unknown as { timer: { _idleTimeout: number } }).timer._idleTimeout).toBe(600000);
     if (fixed) {
       expect(url.searchParams.get("client_id")).toBe("fixed");
       expect(url.searchParams.get("redirect_uri")).toBe("http://localhost:" + d.oauthClient!.port + "/callback");
