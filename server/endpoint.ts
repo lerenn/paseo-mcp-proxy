@@ -31,6 +31,7 @@ export function endpointKey(file: string) {
 export class Endpoint {
   private listener?: ReturnType<typeof createServer>;
   private current = "";
+  private activeKey?: Buffer;
   // Settings whose last start failed, so a retry streak logs once.
   private failed = "";
   constructor(
@@ -42,14 +43,13 @@ export class Endpoint {
     try {
       settings = this.rt.store.load("").endpoint;
     } catch {
+      this.close();
       return;
     }
     const keyFile = settings && resolve(dirname(this.rt.store.path("")), settings.keyFile ?? this.defaultKeyFile);
     const next = settings ? JSON.stringify([settings.port, keyFile]) : "";
-    if (next === this.current) return;
-    this.close();
-    this.current = next;
     if (!settings || !keyFile) {
+      this.close();
       this.failed = "";
       return;
     }
@@ -58,6 +58,9 @@ export class Endpoint {
     try {
       key = Buffer.from(endpointKey(keyFile));
     } catch (error) {
+      this.close();
+      if (this.failed === "key:" + next) return;
+      this.failed = "key:" + next;
       this.rt.log(
         "",
         "endpoint",
@@ -65,6 +68,10 @@ export class Endpoint {
       );
       return;
     }
+    if (next === this.current && this.activeKey?.equals(key)) return;
+    this.close();
+    this.current = next;
+    this.activeKey = key;
     const listener = (this.listener = createServer((req, res) => {
       void this.handle(req, res, key, port).catch(() => {
         if (!res.headersSent) res.writeHead(500).end();
@@ -156,6 +163,7 @@ export class Endpoint {
     this.listener?.closeAllConnections();
     this.listener?.close();
     this.listener = undefined;
+    this.activeKey = undefined;
     this.current = "";
   }
 }

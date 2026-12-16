@@ -111,12 +111,19 @@ it("serves global MCPs to local clients with a bearer key only when enabled", as
   rt.reconcile("", true);
   endpoint.sync();
   await until(() => up(port));
+  const previous = readFileSync(keyFile, "utf8").trim();
+  writeFileSync(keyFile, "short");
+  endpoint.sync();
+  expect(await up(port)).toBe(false);
+  writeFileSync(keyFile, previous + "-rotated");
+  endpoint.sync();
+  await until(() => up(port));
   const key = readFileSync(keyFile, "utf8").trim();
   expect(key.length).toBeGreaterThan(30);
   expect(statSync(keyFile).mode & 0o777).toBe(0o600);
   expect(readFileSync(store.path(""), "utf8")).not.toContain(key);
 
-  for (const authorization of [undefined, "Bearer wrong", key])
+  for (const authorization of [undefined, "Bearer wrong", "Bearer " + previous, key])
     expect(
       (
         await fetch(url(port), {
