@@ -146,3 +146,9 @@ Example config.json with three independent servers
 ```
 
 Only referenced values are resolved. Use `keyEnv` or `secretEnv` for credentials and `env` for child variables. Plain literals in config.json are shared with the repository. Avoid secrets in URLs, client IDs, arguments and agent instructions. OAuth sign-in and refresh tokens remain daemon-local. A global definition always uses global sources, even when inherited by a project.
+
+## Agent tool compatibility
+
+The proxy skips background agents, history opens and sessions where Paseo disables tools. When the host supplies `capabilities.disabledTools`, it excludes those names from direct tools, search results and calls through `mcp_call`. Older hosts can omit capabilities.
+
+Paseo plugin SDK 0.17.0 supports text, structured data and an error flag in `AgentToolResult`. Agents receive MCP content blocks (including images and resources) as JSON text alongside any upstream structured data. Native images and resources need SDK and host support. The MCP endpoint already forwards the original content blocks.
