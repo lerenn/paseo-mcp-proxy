@@ -32,6 +32,7 @@
       "target": "https://issues.example.org/mcp", "auth": "oauth" }
   ]
 }</code></pre>
+<p>Add <code>"toolMode": "search"</code> to the global file to give sessions two tools, <code>mcp_search</code> and <code>mcp_call</code>, instead of every MCP tool. MCPs connected later work without reopening the session. The default is <code>"all"</code>.</p>
 <h2>Project overrides</h2>
 <p>Use <code>.paseo/plugins/mcp-proxy/config.json</code> at the project root. Atlas inherits <code>docs</code>, points <code>issues</code> at a read-only endpoint and adds a local metrics process.</p>
 <pre><code>{
@@ -55,7 +56,7 @@
 <tr><td><code>auth</code></td><td>Choose <code>none</code> or <code>key</code>. Remote MCPs also accept <code>auto</code> and <code>oauth</code>. Omitting this field means <code>none</code>.</td></tr>
 <tr><td><code>header</code></td><td>API key header or local environment variable. The default HTTP header <code>Authorization</code> adds a Bearer prefix.</td></tr>
 <tr><td><code>keyEnv</code></td><td>API key variable name, such as <code>SERVICE_KEY</code>. Use with <code>auth: "key"</code>.</td></tr>
-<tr><td><code>oauthClient</code></td><td>Manual OAuth settings include <code>id</code>, callback <code>port</code> and optional <code>secretEnv</code> with the client secret variable name.</td></tr>
+<tr><td><code>oauthClient</code></td><td>Manual OAuth settings include <code>id</code>, callback <code>port</code> and optional <code>secretEnv</code> with the client secret variable name. Optional <code>scopes</code>, for example <code>["docs:read"]</code>, replace the scopes the server advertises. Optional <code>authorizeParams</code>, for example <code>{"team":"T000EXAMPLE"}</code>, add query parameters to the sign-in page; parameters the flow sets itself are rejected. Optional <code>redirectUri</code>, for example <code>http://127.0.0.1:8090/oauth/callback</code>, replaces <code>port</code>: it is sent verbatim, and a loopback one sets where the callback listener binds.</td></tr>
 <tr><td><code>env</code></td><td>Local command environment, for example <code>{"TOKEN":"${SERVICE_KEY}"}</code>. Commands, arguments, URLs and client IDs also support <code>${NAME}</code>.</td></tr>
 <tr><td><code>disabled</code></td><td>Set to <code>true</code> inside a definition to pause it. At file level, list inherited names to hide.</td></tr>
 <tr><td><code>disabledTools</code></td><td>Array of upstream tool names to exclude before prefixing.</td></tr>

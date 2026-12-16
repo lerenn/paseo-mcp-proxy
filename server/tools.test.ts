@@ -537,3 +537,14 @@ describe("pending sign-ins for an attention consumer", () => {
     await expect.poll(() => inbox.live(), { timeout: 5000 }).toEqual([]);
   }, 10_000);
 });
+
+it("blocks existing sessions from listing or adding commands after opt-out", async () => {
+  const { store, open, call } = await plugin();
+  store.write("", { servers: [], disabled: [], agentTools: true });
+  const tools = await open();
+  store.write("", { servers: [], disabled: [] });
+  const server = { name: "local", transport: "stdio", target: process.execPath, args: ["--version"] };
+  expect((await call(tools, "mcp_proxy_save", { server })).text).toBe("Agent management is disabled.");
+  expect((await call(tools, "mcp_proxy_list", {})).isError).toBe(true);
+  expect(store.load("").servers).toEqual([]);
+});
