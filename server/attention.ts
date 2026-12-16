@@ -5,10 +5,11 @@ import type { ProxyRuntime } from "./proxy";
 
 export const SOURCE = "paseo-mcp-proxy";
 export const WAITING = "Agents get its tools once you sign in.";
+export const RETRY = "Press Sign in to try again.";
 export const PASTE_FIELD = {
   name: "callback",
   label: "Paste the address the browser shows",
-  placeholder: "Paste the address from the sign-in page",
+  placeholder: "Paste the code",
   secret: true,
   submitLabel: "Finish",
 };
@@ -61,12 +62,22 @@ export class SignInAttention {
   }
   items(): AttentionItem[] {
     return [...this.pending].map(([name, entry]) => {
-      const failure = this.rt.connections.get(entry.id)?.signInFailure;
+      const failed = !!this.rt.connections.get(entry.id)?.signInFailure;
+      // Rows are short. A failed sign-in no longer waits for a code, so its row has no field; pressing Sign in brings
+      // it back with the new link. Beside a field the title has room for about 18 characters and the detail for
+      // none, so that row is the MCP's name, with the button and the field's placeholder saying what to do.
+      const field = entry.paste && !failed;
+      const title = field
+        ? entry.title
+        : failed
+          ? "Sign-in to " + entry.title + " failed"
+          : "Sign in to " + entry.title;
+      const detail = field ? undefined : failed ? RETRY : WAITING;
       return {
         key: "sign-in:" + name,
         ...(entry.agentId ? { agentId: entry.agentId } : {}),
-        title: ("Sign in to " + entry.title).slice(0, 120),
-        detail: failure ? ("Sign-in failed: " + failure + ". Press Sign in to try again.").slice(0, 240) : WAITING,
+        title: title.slice(0, 120),
+        ...(detail ? { detail } : {}),
         severity: "warning",
         action: {
           label: "Sign in",
@@ -75,7 +86,7 @@ export class SignInAttention {
           input: { id: entry.id },
           opens: "link",
           dismissRpc: cancelSignIn.name,
-          ...(entry.paste ? { field: PASTE_FIELD } : {}),
+          ...(field ? { field: PASTE_FIELD } : {}),
         },
       };
     });
