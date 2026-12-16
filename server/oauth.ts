@@ -128,7 +128,7 @@ export class Login implements OAuthClientProvider {
   }
   // Stops the sign-in in progress without completing it. False when none is.
   cancel() {
-    const active = !!this.listener;
+    const active = !!this.release;
     this.close();
     return active;
   }
