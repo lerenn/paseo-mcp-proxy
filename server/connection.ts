@@ -1,5 +1,5 @@
 import { setTimeout, clearTimeout } from "node:timers";
-import { Client } from "@modelcontextprotocol/sdk/client/index.js";
+import { ProxyClient } from "./client";
 import { StreamableHTTPClientTransport, StreamableHTTPError } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
 import { SSEClientTransport } from "@modelcontextprotocol/sdk/client/sse.js";
 import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
@@ -9,7 +9,7 @@ import type { Secret } from "./store";
 import { Login, SignInRequired, type Callbacks } from "./oauth";
 
 export class Connection {
-  client?: Client;
+  client?: ProxyClient;
   tools: Tool[] = [];
   status = "Connecting";
   private login: Login;
@@ -132,7 +132,7 @@ export class Connection {
       return;
     }
     const existing = this.client;
-    const client = (this.client ??= new Client({ name: "paseo-mcp-proxy", version: "0.1.0" }));
+    const client = (this.client ??= new ProxyClient());
     try {
       if (!existing) {
         this.challenge = undefined;
@@ -176,13 +176,7 @@ export class Connection {
           }
         };
       }
-      const tools: Tool[] = [];
-      let cursor: string | undefined;
-      do {
-        const page = await client.listTools({ cursor }, { timeout: 15000 });
-        tools.push(...page.tools);
-        cursor = page.nextCursor;
-      } while (cursor && client === this.client);
+      const { tools } = await client.listTools({}, { timeout: 15000 });
       if (client !== this.client) return;
       this.tools = tools;
       this.status = "Connected";
