@@ -8,7 +8,7 @@ import { StreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/
 import type { AgentToolDefinition, PluginServerContext } from "@getpaseo/plugin/server";
 import { z } from "zod";
 import { Store } from "./store";
-import { read } from "../shared/contracts";
+import { change, read } from "../shared/contracts";
 import { loopback } from "./tools";
 
 const cleanup: Array<() => unknown> = [];
@@ -209,6 +209,53 @@ it("finishes a sign-in from a pasted callback and rejects a wrong one", async ()
   });
   expect(done.text).toMatch(/^Signed in to acme-docs\. Status: (Connected|Connecting)\.$/);
   await expect.poll(async () => (await rpc(read, { scope: "" })).rows[0].status).toBe("Connected");
+});
+
+it("cancels a waiting sign-in, closes its loopback listener and says when nothing is waiting", async () => {
+  const { store, open, call, cards, rpc, turnEnd } = await plugin();
+  store.write("", { servers: [], disabled: [], agentTools: true });
+  const target = await oauthMcp();
+  const tools = await open();
+  await call(tools, "mcp_proxy_save", { server: { name: "acme-docs", transport: "http", target, auth: "oauth" } });
+  const status = async () => (await rpc(read, { scope: "" })).rows[0];
+  const idle = await call(tools, "mcp_proxy_change", { name: "acme-docs", action: "cancel" });
+  expect(idle).toEqual({ text: "No sign-in to acme-docs is waiting. Nothing to cancel." });
+
+  await call(tools, "mcp_proxy_sign_in", { name: "acme-docs" });
+  await turnEnd();
+  const url = new URL((cards[0] as { item: { data: { url: string } } }).item.data.url);
+  const redirect = url.searchParams.get("redirect_uri")!;
+  expect((await fetch(redirect)).status).toBe(400);
+  const cancelled = await call(tools, "mcp_proxy_change", { name: "acme-docs", action: "cancel" });
+  expect(cancelled).toEqual({ text: "Cancelled the sign-in to acme-docs. Status: Sign in required." });
+  // Nothing listens on the callback port any more, and the MCP is not disconnected.
+  await expect(fetch(redirect + "?code=ok&state=" + url.searchParams.get("state"))).rejects.toThrow();
+  expect(await status()).toMatchObject({ status: "Sign in required", signInCancelled: true });
+  expect((await status()).signIn).toBeUndefined();
+  expect(store.isDisconnected("", store.load("").servers[0])).toBe(false);
+  const late = await call(tools, "mcp_proxy_finish_sign_in", {
+    name: "acme-docs",
+    callback: redirect + "?code=ok&state=" + url.searchParams.get("state"),
+  });
+  expect(late).toEqual({
+    isError: true,
+    text: "Sign-in failed: This sign-in expired or was cancelled. Start a new sign-in.",
+  });
+
+  // The card's Cancel button uses the same RPC, and a new sign-in clears the cancelled state.
+  await call(tools, "mcp_proxy_sign_in", { name: "acme-docs" });
+  expect((await status()).signInCancelled).toBeUndefined();
+  const row = await status();
+  expect(await rpc(change, { action: "cancelLogin", scope: "", name: "acme-docs", id: row.id })).toEqual({
+    cancelled: true,
+  });
+  expect(await rpc(change, { action: "cancelLogin", scope: "", name: "acme-docs", id: row.id })).toEqual({
+    cancelled: false,
+  });
+  expect((await status()).status).toBe("Sign in required");
+  const activity = (await rpc(read, { scope: "" })).activity.join("\n");
+  expect(activity).toContain('acme-docs · Sign-in cancelled by agent "Docs helper"');
+  expect(activity.match(/Sign-in cancelled by agent/g)).toHaveLength(1);
 });
 
 it("changes, removes and validates MCPs through the screen's checks", async () => {

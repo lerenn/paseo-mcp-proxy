@@ -133,6 +133,7 @@ const row = z.object({
   status: z.string(),
   tools: z.array(z.string()),
   signIn: z.string().optional(),
+  signInCancelled: z.boolean().optional(),
 });
 export type Row = z.infer<typeof row>;
 export const attention = defineRpc({
@@ -167,6 +168,7 @@ export const change = defineRpc({
       "disconnect",
       "login",
       "finishLogin",
+      "cancelLogin",
       "disable",
       "enable",
     ]),
@@ -178,7 +180,7 @@ export const change = defineRpc({
     clientSecret: z.string().trim().min(1).nullable().optional(),
     callback: z.string().optional(),
   }),
-  output: z.object({ url: z.string().optional() }),
+  output: z.object({ url: z.string().optional(), cancelled: z.boolean().optional() }),
 });
 
 export const signInCard = {

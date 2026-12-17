@@ -39,28 +39,38 @@ export function SignInCard({ host, theme, item }: PluginTimelineItemProps<Data>)
     },
     onSuccess: () => void query.refetch(),
   });
+  const cancel = useMutation({
+    mutationFn: () => update({ action: "cancelLogin", scope, name, id: row?.id }),
+    onSuccess: () => void query.refetch(),
+  });
+  const busy = renew.isPending || cancel.isPending;
   const status = !query.data ? "" : (row?.status ?? "Removed");
   const connected = status === "Connected";
   const waiting = status === "Signing in" && row?.signIn === url;
   const replaced = status === "Signing in" && !waiting;
   const retry = status === "Sign in required";
+  const cancelled = retry && !!row?.signInCancelled;
+  const error = renew.error ?? cancel.error;
   const text = connected
     ? "Connected · " + row!.tools.length + (row!.tools.length === 1 ? " tool" : " tools")
     : waiting
       ? "Waiting for you to sign in"
       : replaced
         ? "A newer sign-in link replaced this one"
-        : retry
-          ? "The link expired or sign-in failed"
+        : cancelled
+          ? "Sign-in cancelled"
+          : retry
+            ? "The link expired or sign-in failed"
           : status === "Removed"
             ? "This MCP was removed"
             : status;
-  const tone = connected ? c.statusSuccess : waiting || replaced || !status ? c.foregroundMuted : c.statusWarning;
-  const button = (label: string, onPress: () => void) => (
+  const tone =
+    connected ? c.statusSuccess : waiting || replaced || cancelled || !status ? c.foregroundMuted : c.statusWarning;
+  const button = (label: string, onPress: () => void, plain = false) => (
     <Pressable
       accessibilityRole="button"
       accessibilityLabel={label + ", " + title}
-      disabled={renew.isPending}
+      disabled={busy}
       onPress={onPress}
       style={({ pressed }) => ({
         flexDirection: "row",
@@ -69,14 +79,16 @@ export function SignInCard({ host, theme, item }: PluginTimelineItemProps<Data>)
         paddingVertical: 8,
         paddingHorizontal: 13,
         borderRadius: 8,
-        backgroundColor: c.accent,
-        opacity: pressed || renew.isPending ? 0.8 : 1,
+        borderWidth: plain ? 1 : 0,
+        borderColor: c.border,
+        backgroundColor: plain ? "transparent" : c.accent,
+        opacity: pressed || busy ? 0.8 : 1,
       })}
     >
-      <Icon name="ExternalLink" size={15} color="white" />
+      {!plain && <Icon name="ExternalLink" size={15} color="white" />}
       <Text
         style={{
-          color: "white",
+          color: plain ? c.foreground : "white",
           fontWeight: "600",
           fontSize: 13,
         }}
@@ -125,11 +137,16 @@ export function SignInCard({ host, theme, item }: PluginTimelineItemProps<Data>)
           >
             Sign in to {title}
           </Text>
-          <Text style={{ color: tone, fontSize: 13 }}>{renew.error ? renew.error.message : text || " "}</Text>
+          <Text style={{ color: tone, fontSize: 13 }}>{error ? error.message : text || " "}</Text>
         </View>
       </View>
-      {waiting && button("Open sign-in page", () => void openExternalUrl(url))}
-      {retry && button("New link", () => renew.mutate())}
+      {waiting && (
+        <View style={{ flexDirection: "row", gap: 8 }}>
+          {button("Cancel", () => cancel.mutate(), true)}
+          {button("Open sign-in page", () => void openExternalUrl(url))}
+        </View>
+      )}
+      {retry && button(cancelled ? "Sign in again" : "New link", () => renew.mutate())}
     </View>
   );
 }
