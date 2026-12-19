@@ -28,22 +28,24 @@ export class Callbacks {
   // Where the listener sees a redirect URI, after a reverse proxy maps the callback's path to c.path.
   private static local(c: OAuthCallback, redirect: string) {
     const base = new URL(c.url).pathname;
-    const rest = new URL(redirect).pathname.slice(base.replace(/\/$/, "").length);
-    return ((c.path ?? base).replace(/\/$/, "") + rest).replace(/^$/, "/") || "/";
+    const path = new URL(redirect).pathname;
+    const local = c.path ?? base;
+    if (path === base) return local;
+    return local.replace(/\/$/, "") + path.slice(base.replace(/\/$/, "").length);
   }
   async open(c: OAuthCallback, state: string, finish: (url: string) => Promise<boolean>, redirect = c.url) {
     const key = JSON.stringify(c);
     if (this.listener && this.listener.key !== key) throw Error("OAuth callback settings changed. Retry sign-in.");
     if (!this.listener) {
       const server = createServer(async (req, res) => {
-        const request = new URL(req.url ?? "/", c.url);
-        res.setHeader("connection", "close");
-        // Answer only the callback path and the paths of pending sign-ins, so nothing else is exposed.
-        const paths = [...this.pending.values()].map((p) => p.path);
-        if (request.pathname !== Callbacks.local(c, c.url) && !paths.includes(request.pathname))
-          return void res.writeHead(404).end();
-        const pending = this.pending.get(request.searchParams.get("state") ?? "");
         try {
+          const request = new URL(req.url ?? "/", c.url);
+          res.setHeader("connection", "close");
+          // Answer only the callback path and the paths of pending sign-ins, so nothing else is exposed.
+          const paths = [...this.pending.values()].map((p) => p.path);
+          if (request.pathname !== Callbacks.local(c, c.url) && !paths.includes(request.pathname))
+            return void res.writeHead(404).end();
+          const pending = this.pending.get(request.searchParams.get("state") ?? "");
           if (!pending || pending.path !== request.pathname) throw Error();
           const url = new URL(pending.redirect);
           url.search = request.search;
@@ -205,9 +207,8 @@ export class Login implements OAuthClientProvider {
         this.release = () => listener.close();
         await new Promise<void>((resolve, reject) => {
           listener.once("error", reject);
-          // Otherwise the browser can't reach the listener, and the user pastes the callback.
           const bind = this.manual?.redirectUri ? loopbackBinding(this.manual.redirectUri) : undefined;
-          listener.listen(bind?.port ?? this.manual?.port ?? 0, bind?.host ?? "127.0.0.1", resolve);
+          listener.listen(bind?.port ?? (this.manual?.redirectUri ? 0 : this.manual?.port ?? 0), bind?.host ?? "127.0.0.1", resolve);
         });
         const address = listener.address();
         if (!address || typeof address === "string") throw Error();

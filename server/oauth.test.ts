@@ -161,7 +161,7 @@ it("finishes an exact non-loopback redirect URI from a pasted callback", async (
     transport: "http",
     target: origin,
     auth: "oauth",
-    oauthClient: { id: "acme-client", redirectUri },
+    oauthClient: { id: "acme-client", redirectUri, port: Number(new URL(origin).port) },
   });
   const l = login(d);
   const url = new URL(await l.begin(origin, () => {}));
@@ -263,4 +263,17 @@ it("keeps a loopback redirectUri on its own listener when a shared callback is c
   expect(await (await fetch(redirectUri + "?code=ok&state=" + url.searchParams.get("state"))).text()).toContain(
     "Connected",
   );
+});
+
+it("preserves the listener's trailing slash for an exact manual redirect URI", async () => {
+  const port = await freePort();
+  const url = "https://proxy.example/oauth";
+  const c = config.parse({ oauthCallback: { url, port, path: "/local/" } }).oauthCallback!;
+  const { origin, forms, slack } = await shared(c, url);
+  const auth = new URL(await slack.begin(origin, () => {}));
+  const query = "?code=ok&state=" + auth.searchParams.get("state");
+  const local = "http://127.0.0.1:" + port + "/local";
+  expect((await fetch(local + query)).status).toBe(404);
+  expect(await (await fetch(local + "/" + query)).text()).toContain("Connected");
+  expect(forms[0].get("redirect_uri")).toBe(url);
 });

@@ -2,7 +2,7 @@ import { afterEach, expect, it } from "vitest";
 import { writeFileSync, symlinkSync, mkdtempSync, rmSync, readFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { createServer } from "node:http";
+import { createServer, get } from "node:http";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { SSEServerTransport } from "@modelcontextprotocol/sdk/server/sse.js";
 import { StreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/streamableHttp.js";
@@ -322,6 +322,13 @@ it("routes concurrent sign-ins through a configured external callback", async ()
   expect(urls.map((u) => u.searchParams.get("client_id"))).toEqual(["client", "fixed"]);
   expect(registered).toEqual([[external]]);
   expect((await fetch(external + "?code=ok&state=wrong")).status).toBe(400);
+  await new Promise<void>((resolve, reject) => {
+    get({ host: "127.0.0.1", port, path: "//[" }, (response) => {
+      response.resume();
+      if (response.statusCode === 400) resolve();
+      else reject(Error("Expected malformed callback to return 400"));
+    }).on("error", reject);
+  });
   // Only the callback path answers, even while sign-ins are pending.
   for (const path of ["/other", "/mcp-callback", "/favicon.ico"])
     expect(
@@ -573,6 +580,30 @@ it("appends only the project guidance to the open hook and preserves other promp
   expect(result.appendSystemPrompt).toEqual(["Existing prompt", expect.stringContaining("Dev infrastructure only.")]);
   expect(result.appendSystemPrompt[1]).toContain("annie_dev_");
   expect(result.appendSystemPrompt[1]).toContain(result.tools[0].name);
+  const open = (extra: object) => hooks.get("agent.open.before")!({ request: { ...request, ...extra } }, ctx);
+  expect(await open({ background: true })).toBeUndefined();
+  expect(await open({ capabilities: { tools: false } })).toBeUndefined();
+  const [first, second] = result.tools;
+  const filtered = await open({
+    capabilities: { disabledTools: [first.name] },
+  });
+  expect(filtered.tools.map((t: { name: string }) => t.name)).toEqual([second.name]);
+  expect(filtered.appendSystemPrompt[1]).toContain(second.name);
+  const none = await open({
+    capabilities: { disabledTools: [first.name, second.name] },
+  });
+  expect(none.tools).toEqual([]);
+  expect(none.appendSystemPrompt).toEqual(request.appendSystemPrompt);
+
+  store.write("", { servers: [], disabled: [], toolMode: "search" });
+  const search = await open({ capabilities: { disabledTools: [first.name] } });
+  const [find, call] = search.tools;
+  expect(JSON.parse((await find.execute({ query: "" })).text)).toEqual([
+    expect.objectContaining({ name: second.name }),
+  ]);
+  expect(await call.execute({ name: first.name, arguments: {} }, ctx)).toMatchObject({ isError: true });
+  const limited = await open({ capabilities: { disabledTools: ["mcp_call"] } });
+  expect(limited.tools).toEqual([expect.objectContaining({ name: "mcp_search" })]);
 });
 
 it("isolates dotenv sources, rotates keys and never exposes resolved credentials", async () => {
@@ -686,7 +717,9 @@ it("searches and calls tools in search mode, including servers connected after t
   expect(reopened.instructions).toEqual([]);
   expect(reopened.tools.map((t) => t.name)).toEqual(["mcp_search"]);
   expect(reopened.tools[0].description).toContain("MCP acme: Use for words.");
+  const pending = call.execute({ name: "acme_reverse", arguments: { word: "abc" } }, context);
   store.write("", { servers: [{ ...d, disabledTools: ["reverse"] }], disabled: [], toolMode: "search" });
+  expect((await pending).isError).toBe(true);
   expect((await call.execute({ name: "acme_reverse", arguments: { word: "abc" } }, context)).isError).toBe(true);
   store.write(scope, { servers: [], disabled: ["acme"] });
   expect((await call.execute({ name: "acme_echo", arguments: { word: "hi" } }, context)).isError).toBe(true);
