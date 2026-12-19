@@ -2,16 +2,18 @@ import { setTimeout, clearTimeout } from "node:timers";
 import type { AgentToolDefinition } from "@getpaseo/plugin/server";
 import { z } from "zod";
 import type { CallToolResult } from "@modelcontextprotocol/sdk/types.js";
-import { toolPrefix, toolName, type Row } from "../shared/contracts";
+import { toolPrefix, toolName, workspaceId, type Row } from "../shared/contracts";
 import { EnvironmentError } from "./environment";
 import { Connection } from "./connection";
 import { Callbacks } from "./oauth";
-import { digest, Store } from "./store";
+import { digest, Store, type WorkspaceInfo } from "./store";
 
 const searchLimit = 10;
 
 export class ProxyRuntime {
   projects = new Set<string>();
+  // Workspaces seen this run, by scope. Ones with their own MCPs are also saved in the store.
+  workspaces = new Map<string, WorkspaceInfo>();
   activity: string[] = [];
   connections = new Map<string, Connection>();
   callbacks = new Callbacks(() => {
@@ -23,6 +25,43 @@ export class ProxyRuntime {
   upstream = new WeakMap<object, CallToolResult>();
   constructor(readonly store: Store) {
     this.projects = store.trustedProjects();
+    for (const [scope, info] of Object.entries(store.workspaces())) this.workspaces.set(scope, info);
+  }
+  // The scopes an agent there draws MCPs from, least specific first: global, project, workspace.
+  chain(scope: string) {
+    if (!scope) return [""];
+    const workspace = this.workspaces.get(scope);
+    if (!workspaceId(scope)) return ["", scope];
+    return workspace?.project ? ["", workspace.project, scope] : ["", scope];
+  }
+  // Higher wins when two scopes define the same MCP ID.
+  rank(scope: string, of: string) {
+    return this.chain(scope).indexOf(of);
+  }
+  // The group of a workspace, else of its project.
+  groupOf(scope: string) {
+    let groups;
+    try {
+      groups = this.store.groups();
+    } catch {
+      return undefined;
+    }
+    const chain = this.chain(scope);
+    for (const s of [...chain].reverse()) {
+      if (!s) continue;
+      const id = workspaceId(s);
+      const g = groups.find((g) => (id ? g.workspaces.includes(id) : g.projects.includes(s)));
+      if (g) return g;
+    }
+    return undefined;
+  }
+  // Workspaces with their own MCPs, which stay connected like projects do.
+  workspaceScopes() {
+    return Object.keys(this.store.workspaces());
+  }
+  learn(scope: string, info: WorkspaceInfo) {
+    this.workspaces.set(scope, info);
+    if (Object.hasOwn(this.store.workspaces(), scope)) this.store.setWorkspace(scope, info);
   }
   log(scope: string, name: string, message: string) {
     this.activity.unshift([new Date().toISOString(), scope || "Global", name, message].join(" · "));
@@ -40,7 +79,7 @@ export class ProxyRuntime {
     const errors: string[] = [];
     const active = new Set<string>();
     let disabled: string[] = [];
-    const roots = new Set(["", ...(all ? this.projects : scope ? [scope] : [])]);
+    const roots = new Set(all ? ["", ...this.projects, ...this.workspaceScopes()] : this.chain(scope));
     for (const root of roots) {
       try {
         const config = this.store.load(root);
@@ -74,6 +113,7 @@ export class ProxyRuntime {
                   resolved.key ?? this.store.apiKey(root, server, resolved.server),
                   resolved.clientSecret ?? this.store.clientSecret(root, server, resolved.server),
                   this.callbacks,
+                  (workspaceId(root) ? this.workspaces.get(root)?.directory : root) || undefined,
                 );
                 this.connections.set(id, connection);
               }
@@ -114,7 +154,7 @@ export class ProxyRuntime {
       errors,
       disabled,
       projects: [...this.projects],
-      activity: this.activity.filter((a) => a.includes(" · Global · ") || (scope && a.includes(" · " + scope + " · "))),
+      activity: this.activity.filter((a) => [...roots].some((r) => a.includes(" · " + (r || "Global") + " · "))),
     };
   }
   attentionCount() {
@@ -122,17 +162,34 @@ export class ProxyRuntime {
       (c) => c.status === "Sign in required" || c.status === "Authentication required",
     ).length;
   }
-  effective(scope: string) {
-    const { rows, errors, disabled } = this.reconcile(scope);
+  // What an agent there gets: global MCPs for everyone or its group, then project, then workspace ones. A more
+  // specific scope replaces an MCP with the same ID, and its hidden list hides less specific ones.
+  // `groups` overrides the scope's own group, e.g. for the local endpoint.
+  effective(scope: string, groups?: string[]) {
+    const { rows, errors } = this.reconcile(scope);
     if (errors.length) return [];
-    return rows.filter(
-      (r) =>
-        r.scope || (!disabled.includes(r.server.name) && !rows.some((p) => p.scope && p.server.name === r.server.name)),
-    );
+    const chain = this.chain(scope);
+    const own = this.groupOf(scope)?.name;
+    const reach = groups ?? (own ? [own] : []);
+    let hidden: string[][];
+    try {
+      hidden = chain.map((s) => (s ? this.store.load(s).disabled : []));
+    } catch {
+      return [];
+    }
+    const reaches = (r: Row) => r.scope || !r.server.groups || r.server.groups.some((g) => reach.includes(g));
+    const offered = rows.filter(reaches);
+    return offered.filter((r) => {
+      const rank = chain.indexOf(r.scope);
+      return (
+        !offered.some((p) => p.server.name === r.server.name && chain.indexOf(p.scope) > rank) &&
+        !hidden.some((names, i) => i > rank && names.includes(r.server.name))
+      );
+    });
   }
   // Waits up to 3 s for the effective servers to list their tools.
-  async ready(scope: string) {
-    const rows = this.effective(scope);
+  async ready(scope: string, groups?: string[]) {
+    const rows = this.effective(scope, groups);
     let timer: NodeJS.Timeout | number | undefined;
     try {
       await Promise.race([
@@ -183,8 +240,8 @@ export class ProxyRuntime {
       return "all";
     }
   }
-  search(scope: string, taken: Set<string>, via = "") {
-    const guidance = this.effective(scope).flatMap((r) =>
+  search(scope: string, taken: Set<string>, via = "", groups?: string[]) {
+    const guidance = this.effective(scope, groups).flatMap((r) =>
       r.trusted && !r.disabled && r.server.instructions ? ["MCP " + r.server.name + ": " + r.server.instructions] : [],
     );
     const tools: AgentToolDefinition[] = [
@@ -201,7 +258,7 @@ export class ProxyRuntime {
         }),
         execute: async (input) => {
           const terms = (input as { query: string }).query.toLowerCase().split(/\W+/).filter(Boolean);
-          const matches = this.available(await this.ready(scope))
+          const matches = this.available(await this.ready(scope, groups))
             .map((m) => {
               const text = [m.name, m.mcp, m.tool.description ?? ""].join(" ").toLowerCase();
               return { m, score: terms.filter((t) => text.includes(t)).length };
@@ -224,7 +281,7 @@ export class ProxyRuntime {
         input: z.object({ name: z.string(), arguments: z.record(z.string(), z.unknown()).default({}) }),
         execute: async (input, { signal }) => {
           const { name, arguments: args } = input as { name: string; arguments: Record<string, unknown> };
-          const m = this.available(await this.ready(scope)).find((m) => m.name === name);
+          const m = this.available(await this.ready(scope, groups)).find((m) => m.name === name);
           if (!m) return { isError: true, text: "MCP tool unavailable. Search again." };
           return this.invoke(scope, m.c, m.tool.name, args, signal, via);
         },
@@ -232,11 +289,11 @@ export class ProxyRuntime {
     ];
     return { tools: tools.filter((t) => !taken.has(t.name)), instructions: [] };
   }
-  async session(scope: string, taken: Set<string>, via = "", mode = this.toolMode()) {
-    if (mode === "search") return this.search(scope, taken, via);
+  async session(scope: string, taken: Set<string>, via = "", mode = this.toolMode(), groups?: string[]) {
+    if (mode === "search") return this.search(scope, taken, via, groups);
     const result: AgentToolDefinition[] = [];
     const instructions: string[] = [];
-    const rows = await this.ready(scope);
+    const rows = await this.ready(scope, groups);
     for (const row of rows) {
       const d = row.server;
       const endpoint = this.connections.get(row.id)?.d;
@@ -260,7 +317,7 @@ export class ProxyRuntime {
           input,
           execute: async (args, { signal }) => {
             // Toggling a sibling tool changes the approval digest but keeps this endpoint.
-            const current = this.effective(scope).find(
+            const current = this.effective(scope, groups).find(
               (r) =>
                 r.trusted &&
                 r.scope === row.scope &&
