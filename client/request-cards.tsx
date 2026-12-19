@@ -14,6 +14,7 @@ import {
   type trustCard,
   type Definition,
 } from "../shared/contracts";
+import { DefinitionDetails } from "./definition";
 
 type Theme = PluginTimelineItemProps<unknown>["theme"];
 type ReadData = z.output<typeof read.output>;
@@ -25,17 +26,14 @@ export function placeLabel(scope: string, data?: ReadData) {
   return data?.projectNames?.[scope] || scope.split(/[\\/]/).filter(Boolean).slice(-2).join("/");
 }
 
-// What a definition reaches out to, in one line.
-export function reach(d: Definition) {
-  return d.transport === "stdio" ? [d.target, ...d.args].join(" ") : d.target;
-}
-
 function Frame(props: {
   theme: Theme;
   icon: string;
   iconColor?: string;
   title: string;
   lines: { text: string; tone?: string; mono?: boolean }[];
+  // Details under the text; the actions then sit under them.
+  body?: ReactNode;
   actions?: ReactNode;
 }) {
   const c = props.theme.colors;
@@ -55,11 +53,20 @@ function Frame(props: {
         justifyContent: "space-between",
       }}
     >
-      <View style={{ flexDirection: "row", alignItems: "flex-start", gap: 10, flexShrink: 1, minWidth: 220 }}>
+      <View
+        style={{
+          flexDirection: "row",
+          alignItems: "flex-start",
+          gap: 10,
+          flexShrink: 1,
+          minWidth: 220,
+          ...(props.body ? { flexBasis: "100%" } : {}),
+        }}
+      >
         <View style={{ paddingTop: 1 }}>
           <Icon name={props.icon} size={18} color={props.iconColor ?? c.foregroundMuted} />
         </View>
-        <View style={{ flexShrink: 1, gap: 3 }}>
+        <View style={{ flex: props.body ? 1 : undefined, flexShrink: 1, gap: 3 }}>
           <Text style={{ color: c.foreground, fontWeight: "600", fontSize: 14 }}>{props.title}</Text>
           {props.lines.map((l, i) => (
             <Text
@@ -74,9 +81,14 @@ function Frame(props: {
               {l.text}
             </Text>
           ))}
+          {props.body && <View style={{ marginTop: 6 }}>{props.body}</View>}
         </View>
       </View>
-      {props.actions && <View style={{ flexDirection: "row", gap: 8 }}>{props.actions}</View>}
+      {props.actions && (
+        <View style={{ flexDirection: "row", gap: 8, ...(props.body ? { marginLeft: "auto" } : {}) }}>
+          {props.actions}
+        </View>
+      )}
     </View>
   );
 }
@@ -106,7 +118,7 @@ function Button(props: {
         opacity: pressed || props.busy ? 0.8 : 1,
       })}
     >
-      <Text style={{ color: props.plain ? c.foreground : "white", fontWeight: "600", fontSize: 13 }}>
+      <Text style={{ color: props.plain ? c.foreground : c.accentForeground, fontWeight: "600", fontSize: 13 }}>
         {props.label}
       </Text>
     </Pressable>
@@ -176,7 +188,6 @@ export function TrustCard({ host, theme, item }: PluginTimelineItemProps<z.infer
       iconColor={c.statusWarning}
       title={"An agent added " + title + " to " + where}
       lines={[
-        { text: (local ? "Runs " : s.transport.toUpperCase() + " · ") + reach(s), mono: true },
         {
           text: local
             ? "Trusting runs this command on this computer with Paseo's access."
@@ -185,6 +196,7 @@ export function TrustCard({ host, theme, item }: PluginTimelineItemProps<z.infer
         },
         ...(error ? [{ text: error, tone: c.statusDanger }] : []),
       ]}
+      body={<DefinitionDetails d={s} colors={c} />}
       actions={
         <>
           <Button

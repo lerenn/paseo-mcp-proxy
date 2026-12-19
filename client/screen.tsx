@@ -14,6 +14,7 @@ import { useState } from "react";
 import { Platform, Pressable, Text, TextInput, View } from "react-native";
 import { mcpIcon, normalViewIcon, compactViewIcon } from "./icons";
 import { GroupsTab, placeIcon, type Place } from "./groups";
+import { DefinitionDetails } from "./definition";
 import {
   attention,
   change,
@@ -532,12 +533,14 @@ export function McpProxyScreen({ theme, layout, host, navigation }: PluginScreen
             {cardStatus(r)}
           </Text>
         </View>
-        {!dense && label(s.target + " · " + s.auth + " · " + r.tools.length + " tools")}
+        {!dense && r.trusted && label(s.target + " · " + s.auth + " · " + r.tools.length + " tools")}
         {!r.trusted && (
           <>
-            {label(JSON.stringify(s, null, 2))}
+            <DefinitionDetails d={s} colors={c} />
             {label(
-              "Trust lets this MCP use the referenced daemon variables. Review the destination, command, arguments and project MCP Proxy .env before trusting.",
+              scopeKind(r.scope) === "project"
+                ? "Trust lets it use the daemon variables it reads. Check them and the project MCP Proxy .env first."
+                : "Trust lets it use the daemon variables it reads.",
             )}
             {button("Trust this definition", () => action("trust"), true)}
           </>

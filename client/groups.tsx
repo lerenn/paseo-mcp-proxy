@@ -35,6 +35,7 @@ export function GroupsTab(props: {
     const id = workspaceId(scope);
     return groups.find((g) => (id ? g.workspaces.includes(id) : g.projects.includes(scope)));
   };
+  const count = (n: number, noun: string) => (n ? n + " " + noun + (n === 1 ? "" : "s") : "");
   const members = (g: Group) => [...g.projects, ...g.workspaces.map(workspaceScope)];
   const text = (value: string, style: object = {}) => (
     <Text style={{ color: c.foregroundMuted, fontSize: 13, ...style }}>{value}</Text>
@@ -201,7 +202,8 @@ export function GroupsTab(props: {
                   (value) => setRenaming({ group: g.name, value }),
                   "Group name",
                   () => {
-                    act({ action: "renameGroup", scope: "", name: g.name, group: renaming.value });
+                    if (!renaming.value.trim()) return;
+                    act({ action: "renameGroup", scope: "", name: g.name, group: renaming.value.trim() });
                     setRenaming({ group: "", value: "" });
                   },
                 )
@@ -213,19 +215,34 @@ export function GroupsTab(props: {
               {!editingName &&
                 text(
                   [
-                    g.projects.length + (g.projects.length === 1 ? " project" : " projects"),
-                    g.workspaces.length + (g.workspaces.length === 1 ? " workspace" : " workspaces"),
-                    own.length + (own.length === 1 ? " MCP" : " MCPs"),
-                  ].join(" · "),
+                    count(g.projects.length, "project"),
+                    count(g.workspaces.length, "workspace"),
+                    count(own.length, "MCP"),
+                  ]
+                    .filter(Boolean)
+                    .join(" · ") || "Empty",
                 )}
               <View style={{ flexDirection: "row", gap: 6, marginLeft: "auto" }}>
                 {editingName ? (
                   <>
                     {small("Cancel", () => setRenaming({ group: "", value: "" }))}
                     {small("Save", () => {
-                      act({ action: "renameGroup", scope: "", name: g.name, group: renaming.value });
+                      if (!renaming.value.trim()) return;
+                      act({ action: "renameGroup", scope: "", name: g.name, group: renaming.value.trim() });
                       setRenaming({ group: "", value: "" });
                     })}
+                  </>
+                ) : confirm === g.name ? (
+                  <>
+                    {small("Keep", () => setConfirm(""), undefined, "Keep " + groupName(g))}
+                    {small(
+                      "Remove " + groupName(g),
+                      () => {
+                        setConfirm("");
+                        act({ action: "removeGroup", scope: "", name: g.name });
+                      },
+                      c.statusDanger,
+                    )}
                   </>
                 ) : (
                   <>
@@ -235,19 +252,18 @@ export function GroupsTab(props: {
                       undefined,
                       "Rename " + groupName(g),
                     )}
-                    {small(
-                      confirm === g.name ? "Confirm removal" : "Remove",
-                      () =>
-                        confirm === g.name
-                          ? act({ action: "removeGroup", scope: "", name: g.name })
-                          : setConfirm(g.name),
-                      c.statusDanger,
-                      "Remove " + groupName(g),
-                    )}
+                    {small("Remove", () => setConfirm(g.name), c.statusDanger, "Remove " + groupName(g))}
                   </>
                 )}
               </View>
             </View>
+            {confirm === g.name &&
+              text(
+                (inside.length || own.length
+                  ? "Its projects and workspaces leave it, and its MCPs go back to everyone. "
+                  : "") + "This can't be undone.",
+                { color: c.statusDanger },
+              )}
             <View style={{ gap: 8 }}>
               {text("In this group", { fontWeight: "600", color: c.foreground })}
               <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 8, alignItems: "center" }}>
@@ -277,7 +293,7 @@ export function GroupsTab(props: {
             <View style={{ gap: 8 }}>
               {text("MCPs its agents get", { fontWeight: "600", color: c.foreground })}
               <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 8, alignItems: "center" }}>
-                {own.map((r) => pill(r.id, "Users", r.server.displayName ?? r.server.name, undefined, undefined, true))}
+                {own.map((r) => pill(r.id, "Plug", r.server.displayName ?? r.server.name, undefined, undefined, true))}
                 {!own.length && text("None only for " + groupName(g) + ".")}
               </View>
               {text(
@@ -315,8 +331,8 @@ export function GroupsTab(props: {
             opacity: busy || !mcpId(fresh) ? 0.6 : 1,
           }}
         >
-          <Icon name="Plus" size={15} color="white" />
-          <Text style={{ color: "white", fontWeight: "700" }}>Add group</Text>
+          <Icon name="Plus" size={15} color={c.accentForeground} />
+          <Text style={{ color: c.accentForeground, fontWeight: "700" }}>Add group</Text>
         </Pressable>
       </View>
     </View>
