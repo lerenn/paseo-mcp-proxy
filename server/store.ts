@@ -160,7 +160,8 @@ export class Store {
     this.persist();
   }
   endpoint(scope: string, d: Definition) {
-    const { disabled, disabledTools, displayName, instructions, ...endpoint } = d;
+    // Who gets it (groups) is a label too: moving an MCP between groups keeps its key.
+    const { disabled, disabledTools, displayName, instructions, groups, ...endpoint } = d;
     return digest(scope, endpoint);
   }
   secret(scope: string, d: Definition, resolved = d) {
