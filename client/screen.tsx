@@ -13,6 +13,7 @@ import { useQuery, useMutation } from "@tanstack/react-query";
 import { useState } from "react";
 import { Platform, Pressable, Text, TextInput, View } from "react-native";
 import { mcpIcon, normalViewIcon, compactViewIcon } from "./icons";
+import { GroupsTab, placeIcon, type Place } from "./groups";
 import {
   attention,
   change,
@@ -21,6 +22,10 @@ import {
   callbackUrl,
   instructionLimit,
   mcpId,
+  groupName,
+  scopeKind,
+  workspaceId,
+  workspaceScope,
   type Definition,
   type Row,
 } from "../shared/contracts";
@@ -29,6 +34,7 @@ export const SCREEN_ID = "mcp-proxy";
 const TABS = [
   { id: "overview", label: "Overview", icon: "Gauge" },
   { id: "servers", label: "MCPs", icon: "Server" },
+  { id: "groups", label: "Groups", icon: "Users" },
   { id: "activity", label: "Activity", icon: "Activity" },
 ] as const;
 type TabId = (typeof TABS)[number]["id"];
@@ -90,6 +96,7 @@ export function McpProxyScreen({ theme, layout, host, navigation }: PluginScreen
   const [projectsOpen, setProjectsOpen] = useState(false);
   const [search, setSearch] = useState("");
   const [scope, setScope] = useState("");
+  const [placeSearch, setPlaceSearch] = useState("");
   const [edit, setEdit] = useState<{ row?: Row; d: Definition }>();
   const [args, setArgs] = useState("");
   const [clientId, setClientId] = useState<string>();
@@ -102,21 +109,30 @@ export function McpProxyScreen({ theme, layout, host, navigation }: PluginScreen
   const [error, setError] = useState("");
   const [browserMenu, setBrowserMenu] = useState("");
   const [callback, setCallback] = useState({ id: "", value: "" });
-  const workspaces = useWorkspaces({ where: (w) => !w.background });
-  const matching = useWorkspaces({ hosts: [host.id], where: (w) => !w.background && w.projectRootPath === scope });
-  const workspace = matching.find((w) => w.hostId === host.id) ?? workspaces.find((w) => w.hostId === host.id);
+  // One group per workspace carries its name and project, which plain workspace refs don't.
+  const workspaces = useWorkspaces({
+    hosts: [host.id],
+    where: (w) => !w.background && w.hostId === host.id,
+    groupBy: (w) => ({ key: w.id + "\n" + w.projectRootPath, title: w.title || w.name }),
+  }).map((g) => {
+    const [id, projectRootPath] = g.key.split("\n");
+    return { id, projectRootPath, name: g.title || id };
+  });
+  const own = workspaceId(scope) ? workspaces.find((w) => w.id === workspaceId(scope)) : undefined;
+  const workspace = own ?? workspaces.find((w) => w.projectRootPath === scope) ?? workspaces[0];
   const [more, setMore] = useState("");
   const [confirm, setConfirm] = useState("");
   const get = useRpc(read),
     update = useRpc(change);
   const overview = tab === "overview";
-  const filter = { scope: overview ? "" : scope, overview };
+  const everywhere = overview || tab === "groups";
+  const filter = { scope: everywhere ? "" : scope, overview: everywhere };
   const query = useQuery({
     queryKey: ["mcp-proxy", host.id, filter],
     queryFn: () => get(filter),
     refetchInterval: 3000,
   });
-  const browserRoot = scope || query.data?.projects[0];
+  const browserRoot = (workspaceId(scope) ? own?.projectRootPath : scope) || query.data?.projects[0];
   const canBrowse = !!navigation?.openBrowser && !!(workspace || browserRoot);
   const mutation = useMutation({
     mutationFn: async ({ browser, ...input }: Parameters<typeof update>[0] & { browser?: "default" | "paseo" }) => {
@@ -159,6 +175,7 @@ export function McpProxyScreen({ theme, layout, host, navigation }: PluginScreen
     setCallback({ id: "", value: "" });
     setMore("");
     setProjectsOpen(false);
+    setPlaceSearch("");
     setEdit(undefined);
     setKey("");
     setClientSecret("");
@@ -194,8 +211,18 @@ export function McpProxyScreen({ theme, layout, host, navigation }: PluginScreen
   const matches = rows.filter(
     ({ server }) => !term || [server.displayName, server.name].some((value) => value?.toLowerCase().includes(term)),
   );
-  const overridden = (r: Row) => rows.some((p) => p.scope && p.server.name === r.server.name);
-  const hidden = (r: Row) => !r.scope && !!scope && (data?.disabled.includes(r.server.name) || overridden(r));
+  // Workspace over project over global, as agents see it.
+  const rank = (s: string) => ({ global: 0, project: 1, workspace: 2 })[scopeKind(s)];
+  const overridden = (r: Row) => rows.some((p) => p.server.name === r.server.name && rank(p.scope) > rank(r.scope));
+  const hidden = (r: Row) => r.scope !== scope && !!scope && (data?.disabled.includes(r.server.name) || overridden(r));
+  // A global MCP limited to groups this place isn't in.
+  const elsewhere = (r: Row) =>
+    !r.scope && !!scope && !!r.server.groups && !r.server.groups.includes(data?.group ?? "");
+  const groupTitles = (ids: readonly string[]) =>
+    ids.map((id) => {
+      const g = data?.groups?.find((g) => g.name === id);
+      return g ? groupName(g) : id;
+    });
   const c = theme.colors;
   const pad = layout.compact ? 16 : 28;
   const card = { borderWidth: 1, borderColor: c.border, borderRadius: 12, padding: 16, gap: 12 };
@@ -207,10 +234,27 @@ export function McpProxyScreen({ theme, layout, host, navigation }: PluginScreen
     paddingVertical: 14,
     gap: 12,
   } as const;
-  const scopeLabel = (value: string) =>
-    aliases.data?.[value] ||
-    data?.projectNames?.[value] ||
-    (value ? value.split(/[\\/]/).filter(Boolean).slice(-2).join("/") : "Global");
+  const scopeLabel = (value: string): string => {
+    const id = workspaceId(value);
+    if (id) {
+      const w = workspaces.find((w) => w.id === id);
+      return data?.workspaces?.[value]?.name || w?.name || "Workspace";
+    }
+    return (
+      aliases.data?.[value] ||
+      data?.projectNames?.[value] ||
+      (value ? value.split(/[\\/]/).filter(Boolean).slice(-2).join("/") : "Global")
+    );
+  };
+  // Projects and workspaces of this daemon, for the group picker and the place list.
+  const places: Place[] = [
+    ...(data?.projects ?? []).map((p) => ({ scope: p, name: scopeLabel(p), detail: "Project" })),
+    ...workspaces.map((w) => ({
+      scope: workspaceScope(w.id),
+      name: w.name,
+      detail: "Workspace in " + scopeLabel(w.projectRootPath),
+    })),
+  ];
   const sortControls = columns.map((column) => {
     const title = !overview && column === "MCP" ? "Name" : column;
     const active = sort.column === column;
@@ -232,8 +276,19 @@ export function McpProxyScreen({ theme, layout, host, navigation }: PluginScreen
       </Pressable>
     );
   });
-  const cardScope = (r: Row) => (r.scope !== scope ? "Inherited" : scope ? "Project" : "Global");
-  const cardStatus = (r: Row) => (hidden(r) ? (overridden(r) ? "Overridden" : "Hidden") : r.status);
+  const cardScope = (r: Row) =>
+    (r.scope !== scope
+      ? "Inherited"
+      : { global: "Global", project: "Project", workspace: "Workspace" }[scopeKind(scope)]) +
+    (!r.scope && r.server.groups ? " · " + groupTitles(r.server.groups).join(", ") : "");
+  const cardStatus = (r: Row) =>
+    hidden(r)
+      ? overridden(r)
+        ? "Overridden"
+        : "Hidden"
+      : elsewhere(r)
+        ? "Only for " + groupTitles(r.server.groups!).join(", ")
+        : r.status;
   const sortScope = (r: Row) => (overview ? scopeLabel(r.scope) : cardScope(r));
   const sortStatus = (r: Row) => (overview ? r.status : cardStatus(r));
   function compareRows(a: Row, b: Row) {
@@ -385,6 +440,46 @@ export function McpProxyScreen({ theme, layout, host, navigation }: PluginScreen
           : undefined,
     });
   }
+  // Which group this project or workspace is in, changed in place.
+  function placeGroup() {
+    const id = workspaceId(scope);
+    const explicit = data?.groups?.find((g) => (id ? g.workspaces.includes(id) : g.projects.includes(scope)));
+    const inherited = !explicit && data?.group ? data.groups.find((g) => g.name === data.group) : undefined;
+    const choose = (name: string | null) =>
+      mutation.mutate({ action: "setGroup", scope, name: name ?? explicit?.name ?? "none", group: name });
+    return (
+      <View style={{ ...line, gap: 6 }}>
+        {label("Group")}
+        {[undefined, ...(data?.groups ?? [])].map((g) => {
+          const selected = g ? explicit?.name === g.name : !explicit;
+          const title = g ? groupName(g) : inherited ? "Same as project · " + groupName(inherited) : "None";
+          return (
+            <Pressable
+              key={g?.name ?? ""}
+              accessibilityRole="button"
+              accessibilityLabel={"Group: " + title}
+              accessibilityState={{ selected }}
+              disabled={mutation.isPending || selected}
+              onPress={() => choose(g?.name ?? null)}
+              style={{
+                ...line,
+                gap: 5,
+                paddingVertical: 5,
+                paddingHorizontal: 11,
+                borderRadius: 16,
+                borderWidth: 1,
+                borderColor: selected ? c.accent : c.border,
+                backgroundColor: selected ? c.accent : "transparent",
+              }}
+            >
+              {g && <Icon name="Users" size={13} color={selected ? c.accentForeground : c.foregroundMuted} />}
+              <Text style={{ fontSize: 13, color: selected ? c.accentForeground : c.foreground }}>{title}</Text>
+            </Pressable>
+          );
+        })}
+      </View>
+    );
+  }
   function serverCard(r: Row) {
     const s = r.server;
     const local = r.scope === scope;
@@ -427,7 +522,7 @@ export function McpProxyScreen({ theme, layout, host, navigation }: PluginScreen
           <Text
             style={{
               color:
-                hidden(r) || r.disabled
+                hidden(r) || elsewhere(r) || r.disabled
                   ? c.foregroundMuted
                   : r.status === "Connected"
                     ? c.statusSuccess
@@ -583,7 +678,9 @@ export function McpProxyScreen({ theme, layout, host, navigation }: PluginScreen
         )}
         {tab === "servers" && !local && !overridden(r) && (
           <View style={line}>
-            {button(hidden(r) ? "Restore" : "Hide for project", () => action(hidden(r) ? "restore" : "hide"))}
+            {button(hidden(r) ? "Restore" : "Hide for " + scopeKind(scope), () =>
+              action(hidden(r) ? "restore" : "hide"),
+            )}
             {button("Override", () => editor({ ...r, id: "", scope }))}
           </View>
         )}
@@ -624,7 +721,7 @@ export function McpProxyScreen({ theme, layout, host, navigation }: PluginScreen
               </Text>
               <Pressable
                 accessibilityRole="button"
-                accessibilityLabel={"Choose project, " + scopeLabel(scope)}
+                accessibilityLabel={"Choose global, project or workspace, " + scopeLabel(scope)}
                 accessibilityState={{ expanded: projectsOpen }}
                 disabled={mutation.isPending}
                 onPress={() => setProjectsOpen((open) => !open)}
@@ -641,7 +738,7 @@ export function McpProxyScreen({ theme, layout, host, navigation }: PluginScreen
                   paddingVertical: 7,
                 }}
               >
-                <Icon name={scope ? "FolderGit2" : "Globe"} size={16} color={c.accentForeground} />
+                <Icon name={placeIcon(scope)} size={16} color={c.accentForeground} />
                 <Text numberOfLines={1} ellipsizeMode="middle" style={{ flexShrink: 1, color: c.accentForeground }}>
                   {scopeLabel(scope)}
                 </Text>
@@ -849,13 +946,13 @@ export function McpProxyScreen({ theme, layout, host, navigation }: PluginScreen
                               paddingVertical: 4,
                               borderRadius: 14,
                               borderWidth: 1,
-                              borderColor: r.scope ? c.border : c.accent,
+                              borderColor: r.scope || r.server.groups ? c.border : c.accent,
                               maxWidth: "100%",
                             }}
                           >
                             <Icon
-                              name={r.scope ? "FolderGit2" : "Globe"}
-                              color={r.scope ? c.foregroundMuted : c.accent}
+                              name={!r.scope && r.server.groups ? "Users" : placeIcon(r.scope)}
+                              color={r.scope || r.server.groups ? c.foregroundMuted : c.accent}
                               size={13}
                             />
                             <Text
@@ -863,10 +960,12 @@ export function McpProxyScreen({ theme, layout, host, navigation }: PluginScreen
                                 flexShrink: 1,
                                 fontSize: 12,
                                 fontWeight: "600",
-                                color: r.scope ? c.foreground : c.accent,
+                                color: r.scope || r.server.groups ? c.foreground : c.accent,
                               }}
                             >
-                              {scopeLabel(r.scope)}
+                              {!r.scope && r.server.groups
+                                ? groupTitles(r.server.groups).join(", ")
+                                : scopeLabel(r.scope)}
                             </Text>
                           </View>
                         </View>
@@ -899,29 +998,58 @@ export function McpProxyScreen({ theme, layout, host, navigation }: PluginScreen
                 patch({ displayName, name: edit.row ? d.name : mcpId(displayName) }),
               )}
               {label("ID · " + (d.name || "Generated from the display name"))}
-              <View style={line}>
-                {(["auto", "http", "sse", "stdio"] as const).map((transport) => (
-                  <View key={transport}>
-                    {button(
-                      { auto: "Auto", http: "Streamable HTTP", sse: "Legacy SSE", stdio: "Local stdio" }[transport],
-                      () => {
-                        if (transport === d.transport) return;
-                        if (transport !== "stdio" && d.transport !== "stdio") return patch({ transport });
-                        setKeyEnv(undefined);
-                        setSecretEnv(undefined);
-                        setChildEnv("");
-                        setKey("");
-                        setClientSecret("");
-                        setClientId(undefined);
-                        setPort("43127");
-                        patch({ transport, target: "", auth: transport === "stdio" ? "none" : "auto" });
-                      },
-                      d.transport === transport,
-                    )}
+              {!scope && (
+                <View style={{ gap: 6 }}>
+                  {label("Who gets it")}
+                  <View style={line}>
+                    {button("Every agent", () => patch({ groups: undefined }), !d.groups)}
+                    {(data?.groups ?? []).map((g) => (
+                      <View key={g.name}>
+                        {button(
+                          groupName(g),
+                          () => {
+                            const next = d.groups?.includes(g.name)
+                              ? d.groups.filter((n) => n !== g.name)
+                              : [...(d.groups ?? []), g.name];
+                            patch({ groups: next.length ? next : undefined });
+                          },
+                          !!d.groups?.includes(g.name),
+                        )}
+                        <View style={line}>
+                          {(["auto", "http", "sse", "stdio"] as const).map((transport) => (
+                            <View key={transport}>
+                              {button(
+                                { auto: "Auto", http: "Streamable HTTP", sse: "Legacy SSE", stdio: "Local stdio" }[
+                                  transport
+                                ],
+                                () => {
+                                  if (transport === d.transport) return;
+                                  if (transport !== "stdio" && d.transport !== "stdio") return patch({ transport });
+                                  setKeyEnv(undefined);
+                                  setSecretEnv(undefined);
+                                  setChildEnv("");
+                                  setKey("");
+                                  setClientSecret("");
+                                  setClientId(undefined);
+                                  setPort("43127");
+                                  patch({ transport, target: "", auth: transport === "stdio" ? "none" : "auto" });
+                                },
+                                d.transport === transport,
+                              )}
+                            </View>
+                          ))}
+                        </View>
+                        {d.transport === "auto" && label("Try Streamable HTTP first, then legacy SSE at the same URL.")}
+                      </View>
+                    ))}
                   </View>
-                ))}
-              </View>
-              {d.transport === "auto" && label("Try Streamable HTTP first, then legacy SSE at the same URL.")}
+                  {label(
+                    d.groups
+                      ? "Only agents whose workspace or project is in " + groupTitles(d.groups).join(" or ") + "."
+                      : "Every agent on this daemon, in any project.",
+                  )}
+                </View>
+              )}
               {field(d.transport === "stdio" ? "Command" : "MCP URL", d.target, (target) => patch({ target }))}
               {d.transport === "stdio" && field("Arguments · JSON array", args, setArgs)}
               {d.transport === "stdio" && field("Child environment · optional JSON object", childEnv, setChildEnv)}
@@ -1083,16 +1211,38 @@ export function McpProxyScreen({ theme, layout, host, navigation }: PluginScreen
               </View>
             </View>
           )}
+          {!edit && tab === "servers" && !!scope && data && placeGroup()}
           {!edit && tab === "servers" && data && term && !matches.length && label("No matching MCPs.")}
           {!edit && tab === "servers" && matches.sort(compareRows).map(serverCard)}
           {!edit && tab === "servers" && (
             <View style={{ marginTop: matches.length ? 16 : 0 }}>{button("Add MCP", () => editor(), true)}</View>
           )}
+          {tab === "groups" && (
+            <GroupsTab
+              theme={theme}
+              data={data}
+              places={places}
+              label={scopeLabel}
+              busy={mutation.isPending}
+              act={(input) => mutation.mutate(input)}
+              open={(value) => {
+                reset();
+                setScope(value);
+                setSearch("");
+                setTab("servers");
+              }}
+            />
+          )}
           {tab === "activity" &&
             (data?.activity.length
               ? data.activity.map((a, i) => (
                   <View key={i} style={card}>
-                    {label(a)}
+                    {label(
+                      a
+                        .split(" · ")
+                        .map((part, j) => (j === 1 && part !== "Global" ? scopeLabel(part) : part))
+                        .join(" · "),
+                    )}
                   </View>
                 ))
               : label("No recent activity."))}
@@ -1135,50 +1285,97 @@ export function McpProxyScreen({ theme, layout, host, navigation }: PluginScreen
               padding: 4,
             }}
           >
-            <ScrollView style={{ maxHeight: layout.compact ? 160 : 260 }}>
-              {[...new Set(["", ...(data?.projects ?? []), scope])].map((value) => {
-                const selected = value === scope;
-                return (
-                  <Pressable
-                    key={value || "global"}
-                    accessibilityRole="button"
-                    accessibilityLabel={value || "Global"}
-                    accessibilityState={{ selected }}
-                    onPress={() => {
-                      setProjectsOpen(false);
-                      if (!selected) {
-                        reset();
-                        setScope(value);
-                        setSearch("");
-                      }
-                    }}
-                    style={({ pressed }) => ({
-                      ...line,
-                      flexWrap: "nowrap",
-                      paddingHorizontal: 12,
-                      paddingVertical: 11,
-                      borderRadius: 8,
-                      backgroundColor: pressed ? c.border : "transparent",
-                    })}
-                  >
-                    <Icon
-                      name={value ? "FolderGit2" : "Globe"}
-                      color={selected ? c.accent : c.foregroundMuted}
-                      size={16}
-                    />
-                    <Text
-                      style={{
-                        flex: 1,
-                        color: selected ? c.accent : c.foreground,
-                        fontWeight: selected ? "600" : "400",
+            <View style={{ padding: 6 }}>
+              <TextInput
+                accessibilityLabel="Search projects and workspaces"
+                placeholder="Search projects and workspaces"
+                placeholderTextColor={c.foregroundMuted}
+                autoCapitalize="none"
+                autoCorrect={false}
+                value={placeSearch}
+                onChangeText={setPlaceSearch}
+                style={{
+                  height: 34,
+                  paddingHorizontal: 10,
+                  borderRadius: 8,
+                  borderWidth: 1,
+                  borderColor: c.border,
+                  color: c.foreground,
+                  fontSize: 14,
+                }}
+              />
+            </View>
+            <ScrollView style={{ maxHeight: layout.compact ? 220 : 340 }}>
+              {[
+                ...new Set([
+                  "",
+                  scope,
+                  ...(data?.projects ?? []),
+                  // Workspaces with their own MCPs or group first; the search reaches every workspace.
+                  ...Object.keys(data?.workspaces ?? {}),
+                  ...(placeSearch.trim() ? places.map((p) => p.scope) : []),
+                ]),
+              ]
+                .filter((value) => {
+                  const term = placeSearch.trim().toLowerCase();
+                  return !term || scopeLabel(value).toLowerCase().includes(term);
+                })
+                .slice(0, 60)
+                .map((value) => {
+                  const selected = value === scope;
+                  const g =
+                    value &&
+                    data?.groups?.find((g) =>
+                      workspaceId(value) ? g.workspaces.includes(workspaceId(value)!) : g.projects.includes(value),
+                    );
+                  return (
+                    <Pressable
+                      key={value || "global"}
+                      accessibilityRole="button"
+                      accessibilityLabel={scopeLabel(value)}
+                      accessibilityState={{ selected }}
+                      onPress={() => {
+                        setProjectsOpen(false);
+                        if (!selected) {
+                          reset();
+                          setScope(value);
+                          setSearch("");
+                        }
                       }}
+                      style={({ pressed }) => ({
+                        ...line,
+                        flexWrap: "nowrap",
+                        paddingHorizontal: 12,
+                        paddingVertical: 11,
+                        borderRadius: 8,
+                        backgroundColor: pressed ? c.border : "transparent",
+                      })}
                     >
-                      {scopeLabel(value)}
-                    </Text>
-                    {selected && <Icon name="Check" color={c.accent} size={16} />}
-                  </Pressable>
-                );
-              })}
+                      <Icon name={placeIcon(value)} color={selected ? c.accent : c.foregroundMuted} size={16} />
+                      <View style={{ flex: 1, minWidth: 0 }}>
+                        <Text
+                          numberOfLines={1}
+                          style={{ color: selected ? c.accent : c.foreground, fontWeight: selected ? "600" : "400" }}
+                        >
+                          {scopeLabel(value)}
+                        </Text>
+                        {!!value && (
+                          <Text numberOfLines={1} style={{ color: c.foregroundMuted, fontSize: 12 }}>
+                            {(workspaceId(value)
+                              ? "Workspace in " +
+                                scopeLabel(
+                                  data?.workspaces?.[value]?.project ??
+                                    workspaces.find((w) => w.id === workspaceId(value))?.projectRootPath ??
+                                    "",
+                                )
+                              : "Project") + (g ? " · " + groupName(g) : "")}
+                          </Text>
+                        )}
+                      </View>
+                      {selected && <Icon name="Check" color={c.accent} size={16} />}
+                    </Pressable>
+                  );
+                })}
               {query.isPending && label("Loading projects…")}
             </ScrollView>
           </View>

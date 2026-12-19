@@ -1,6 +1,7 @@
 import { expect, it, vi } from "vitest";
 import type { PluginScreenProps } from "@getpaseo/plugin/client";
 import { McpProxyScreen, sharedNames } from "./screen";
+import { GroupsTab } from "./groups";
 
 const state: unknown[] = [];
 let cursor = 0;
@@ -35,7 +36,13 @@ vi.mock("react-native", () => ({
 vi.mock("@getpaseo/plugin/client", () => ({
   openExternalUrl: external,
   getPaseoClient: (id: string) => clients(id),
-  useWorkspaces: () => [{ id: "ws", hostId: "desktop" }],
+  // Honors the host filter, and answers grouped queries with one group per workspace.
+  useWorkspaces: (q?: { hosts?: string[]; groupBy?: unknown }) => {
+    if (q?.hosts && !q.hosts.includes("desktop")) return [];
+    return q?.groupBy
+      ? [{ key: "ws\n/lab/project", title: "Lab", items: [{ id: "ws", hostId: "desktop" }] }]
+      : [{ id: "ws", hostId: "desktop" }];
+  },
   useHosts: () => [],
   useRpc: () => update,
 }));
@@ -66,6 +73,11 @@ vi.mock("@tanstack/react-query", () => ({
       disabled: [],
       errors: [],
       activity: [],
+      groups: [
+        { name: "work", displayName: "Work", projects: ["/lab/project"], workspaces: [] },
+        { name: "personal", displayName: "Personal", projects: [], workspaces: [] },
+      ],
+      workspaces: {},
     },
   }),
   useMutation: ({ mutationFn }: { mutationFn: typeof run }) => {
@@ -323,4 +335,95 @@ it("shows the pasted callback address so a wrong paste can be seen", () => {
   } finally {
     extra.length = 0;
   }
+});
+
+it("limits a global MCP to groups from the editor, or gives it to every agent", () => {
+  state.length = 0;
+  mutate.mockClear();
+  press("MCPs");
+  press("Add MCP");
+  const input = (name: string, value: string) =>
+    render().find((n) => n.type === "TextInput" && n.props.accessibilityLabel?.startsWith(name))!.props.onChangeText!(
+      value,
+    );
+  input("Display name", "Tickets");
+  input("MCP URL", "https://example.org/mcp");
+  press("Work");
+  press("Save");
+  expect(mutate.mock.lastCall![0]).toMatchObject({ scope: "", server: { name: "tickets", groups: ["work"] } });
+  press("Every agent");
+  press("Save");
+  expect(mutate.mock.lastCall![0].server.groups).toBeUndefined();
+});
+
+it("moves the selected project between groups from its MCPs", () => {
+  state.length = 0;
+  mutate.mockClear();
+  press("Manage Alpha in /lab/project");
+  const selected = () =>
+    render().find((n) => n.props.accessibilityLabel?.startsWith("Group: ") && n.props.accessibilityState?.selected)
+      ?.props.accessibilityLabel;
+  expect(selected()).toBe("Group: Work");
+  press("Group: Personal");
+  expect(mutate).toHaveBeenLastCalledWith({
+    action: "setGroup",
+    scope: "/lab/project",
+    name: "personal",
+    group: "personal",
+  });
+  press("Group: None");
+  expect(mutate).toHaveBeenLastCalledWith({ action: "setGroup", scope: "/lab/project", name: "work", group: null });
+});
+
+it("shows each group's places and MCPs, and adds or takes out places", () => {
+  state.length = 0;
+  cursor = 0;
+  const act = vi.fn();
+  const open = vi.fn();
+  const data = {
+    groups: [{ name: "work", displayName: "Work", projects: ["/lab/project"], workspaces: ["ws-1"] }],
+    rows: [
+      { id: "t", scope: "", server: { name: "tickets", displayName: "Tickets", groups: ["work"] } },
+      { id: "b", scope: "", server: { name: "browser" } },
+    ],
+  };
+  const places = [
+    { scope: "/lab/project", name: "Lab", detail: "Project" },
+    { scope: "workspace:ws-1", name: "Site", detail: "Workspace in Lab" },
+    { scope: "workspace:ws-2", name: "Notes", detail: "Workspace in Lab" },
+  ];
+  type Node = { type: string; props: { accessibilityLabel?: string; children?: unknown; onPress?: () => void } };
+  const nodes = () => {
+    cursor = 0;
+    const out: Node[] = [];
+    const visit = (n: unknown) => {
+      if (Array.isArray(n)) n.forEach(visit);
+      else if (n && typeof n === "object" && "props" in n) {
+        out.push(n as Node);
+        visit((n as Node).props.children);
+      }
+    };
+    visit(
+      GroupsTab({
+        theme: { colors: {} } as never,
+        data: data as never,
+        places,
+        label: (scope) => places.find((p) => p.scope === scope)?.name ?? scope,
+        busy: false,
+        act,
+        open,
+      }),
+    );
+    return out;
+  };
+  const tap = (label: string) => nodes().find((n) => n.props.accessibilityLabel === label)!.props.onPress!();
+  const texts = () => nodes().flatMap((n) => (typeof n.props.children === "string" ? [n.props.children] : []));
+  expect(texts()).toEqual(expect.arrayContaining(["Lab", "Site", "Tickets", "And every global MCP: browser."]));
+  tap("Take Site out of the group");
+  expect(act).toHaveBeenLastCalledWith({ action: "setGroup", scope: "workspace:ws-1", name: "work", group: null });
+  tap("Open Lab MCPs");
+  expect(open).toHaveBeenCalledWith("/lab/project");
+  tap("Add a project or workspace to Work");
+  tap("Put Notes in Work");
+  expect(act).toHaveBeenLastCalledWith({ action: "setGroup", scope: "workspace:ws-2", name: "work", group: "work" });
 });
