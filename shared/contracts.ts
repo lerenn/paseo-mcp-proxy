@@ -141,6 +141,8 @@ export const config = z
         keyFile: z.string().trim().min(1).optional(),
         // Defaults to toolMode; "all" suits clients that discover tools by name or schema.
         tools: z.enum(["all", "search"]).optional(),
+        // Groups (ID or name) whose MCPs it also serves. Absent serves only the MCPs for everyone.
+        groups: z.array(z.string().trim().min(1)).optional(),
       })
       .optional(),
     // Global only. Absent means the starting groups, Work and Personal.

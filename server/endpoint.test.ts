@@ -219,6 +219,44 @@ it("follows the global tool mode unless the endpoint sets its own", async () => 
   expect((await rt.session("", new Set())).tools).toHaveLength(4);
 });
 
+it("serves group MCPs only for the groups the endpoint names", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "endpoint-"));
+  const store = new Store(dir);
+  const rt = new ProxyRuntime(store);
+  const endpoint = new Endpoint(rt, join(dir, "endpoint.key"));
+  cleanup.push(
+    () => rmSync(dir, { recursive: true, force: true }),
+    () => rt.close(),
+    () => endpoint.close(),
+  );
+  const [first, second, third] = [await fixture(), await fixture(), await fixture()];
+  const port = await freePort();
+  const servers = [
+    definition.parse({ name: "docs", transport: "http", target: first }),
+    definition.parse({ name: "tracker", transport: "http", target: second, groups: ["work"] }),
+    definition.parse({ name: "music", transport: "http", target: third, groups: ["personal"] }),
+  ];
+  store.write("", { servers, disabled: [], endpoint: { port } });
+  rt.reconcile("", true);
+  endpoint.sync();
+  await until(() => up(port));
+  const c = await client(port, readFileSync(join(dir, "endpoint.key"), "utf8").trim());
+  const names = async () => (await c.listTools()).tools.map((t) => t.name).sort();
+  expect(await names()).toEqual(["docs_echo", "docs_erase"]);
+
+  store.write("", { servers, disabled: [], endpoint: { port, groups: ["Work"] } });
+  expect(await names()).toEqual(["docs_echo", "docs_erase", "tracker_echo", "tracker_erase"]);
+  expect(await c.callTool({ name: "tracker_echo", arguments: { word: "hi" } })).toEqual({
+    content: [{ type: "text", text: "hi" }],
+  });
+  expect((await c.callTool({ name: "music_echo", arguments: { word: "hi" } })).isError).toBe(true);
+  // Agents in no group still get only the MCPs for everyone.
+  expect((await rt.session("", new Set())).tools.map((t) => t.name).sort()).toEqual(["docs_echo", "docs_erase"]);
+
+  store.write("", { servers, disabled: [], endpoint: { port, groups: ["work", "personal"] } });
+  expect(await names()).toHaveLength(6);
+});
+
 it("passes upstream results through unchanged while agent tools keep text", async () => {
   const dir = mkdtempSync(join(tmpdir(), "endpoint-"));
   const store = new Store(dir);
