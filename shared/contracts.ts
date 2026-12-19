@@ -67,6 +67,8 @@ export const definition = z
       .default("Authorization"),
     disabledTools: z.array(z.string()).default([]),
     disabled: z.boolean().default(false),
+    // Global only: just the agents whose workspace or project is in one of these groups get this MCP.
+    groups: z.array(name).optional(),
   })
   .superRefine((d, c) => {
     if (d.keyEnv && d.auth !== "key")
@@ -104,6 +106,25 @@ export const oauthCallback = z.strictObject({
   path: z.string().startsWith("/").optional(),
 });
 export type OAuthCallback = z.infer<typeof oauthCallback>;
+// Global only: a named set of projects and workspaces. A workspace's own group wins over its project's.
+export const group = z.strictObject({
+  name: z.string().regex(/^[a-zA-Z0-9-]+$/, "Use letters, digits or hyphens in the group ID."),
+  displayName: z.string().trim().min(1, "Enter a group name.").optional(),
+  projects: z.array(z.string().min(1)).default([]),
+  workspaces: z.array(z.string().min(1)).default([]),
+});
+export type Group = z.infer<typeof group>;
+export const defaultGroups: Group[] = [
+  { name: "work", displayName: "Work", projects: [], workspaces: [] },
+  { name: "personal", displayName: "Personal", projects: [], workspaces: [] },
+];
+export const groupName = (g: Group) => g.displayName ?? g.name;
+// Scopes: "" is global, an absolute path is a project root, and "workspace:<id>" is one workspace.
+const workspacePrefix = "workspace:";
+export const workspaceScope = (id: string) => workspacePrefix + id;
+export const workspaceId = (scope: string) =>
+  scope.startsWith(workspacePrefix) ? scope.slice(workspacePrefix.length) : undefined;
+export const scopeKind = (scope: string) => (!scope ? "global" : workspaceId(scope) ? "workspace" : "project");
 export const config = z
   .strictObject({
     servers: z.array(definition).default([]),
@@ -122,8 +143,18 @@ export const config = z
         tools: z.enum(["all", "search"]).optional(),
       })
       .optional(),
+    // Global only. Absent means the starting groups, Work and Personal.
+    groups: z.array(group).optional(),
   })
-  .refine((v) => new Set(v.servers.map((s) => s.name)).size === v.servers.length);
+  .refine((v) => new Set(v.servers.map((s) => s.name)).size === v.servers.length)
+  .superRefine((v, c) => {
+    const groups = v.groups ?? [];
+    if (new Set(groups.map((g) => g.name)).size !== groups.length)
+      c.addIssue({ code: "custom", message: "Each group needs its own ID." });
+    const members = groups.flatMap((g) => [...g.projects, ...g.workspaces.map(workspaceScope)]);
+    if (new Set(members).size !== members.length)
+      c.addIssue({ code: "custom", message: "A project or workspace can be in one group only." });
+  });
 const row = z.object({
   server: definition,
   scope: z.string(),
@@ -153,6 +184,13 @@ export const read = defineRpc({
     activity: z.array(z.string()),
     errors: z.array(z.string()),
     callback: z.string().optional(),
+    groups: z.array(group).default([]),
+    // Workspaces that have MCPs or a group, plus the one asked for: name, project root and the group it is in.
+    workspaces: z
+      .record(z.string(), z.object({ name: z.string(), project: z.string(), group: z.string().optional() }))
+      .default({}),
+    // The group agents in the selected project or workspace are in.
+    group: z.string().optional(),
   }),
 });
 export const change = defineRpc({
@@ -171,6 +209,10 @@ export const change = defineRpc({
       "cancelLogin",
       "disable",
       "enable",
+      "setGroup",
+      "addGroup",
+      "renameGroup",
+      "removeGroup",
     ]),
     scope: z.string(),
     name,
@@ -179,6 +221,8 @@ export const change = defineRpc({
     key: z.string().optional(),
     clientSecret: z.string().trim().min(1).nullable().optional(),
     callback: z.string().optional(),
+    // setGroup: the group to put the scope in, or null to take it out. addGroup and renameGroup: the display name.
+    group: z.string().nullable().optional(),
   }),
   output: z.object({ url: z.string().optional(), cancelled: z.boolean().optional() }),
 });
@@ -200,6 +244,19 @@ export const signInCard = {
   kind: "sign-in",
   version: 1,
   schema: z.object({ scope: z.string(), name, title: z.string(), url: z.string() }),
+};
+
+// An agent's request to trust a project or workspace MCP it added. The button trusts only this exact definition.
+export const trustCard = {
+  kind: "trust",
+  version: 1,
+  schema: z.object({ scope: z.string(), name, title: z.string(), id: z.string() }),
+};
+// An agent's request to put its workspace or project in a group. Only the user's click does it.
+export const groupCard = {
+  kind: "group",
+  version: 1,
+  schema: z.object({ scope: z.string(), title: z.string(), group: z.string(), groupTitle: z.string() }),
 };
 
 export function toolPrefix(server: string) {

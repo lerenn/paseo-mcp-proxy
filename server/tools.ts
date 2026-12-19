@@ -3,57 +3,68 @@ import type { PaseoApi } from "@getpaseo/client";
 import type { RpcInput } from "@getpaseo/plugin";
 import { defineAgentTool, type AgentToolContext, type AgentToolDefinition } from "@getpaseo/plugin/server";
 import { z } from "zod";
-import { definition, signInCard, type change, type Row } from "../shared/contracts";
+import {
+  definition,
+  groupCard,
+  groupName,
+  scopeKind,
+  signInCard,
+  trustCard,
+  type change,
+  type Row,
+} from "../shared/contracts";
 import { digest, type Store } from "./store";
 import type { ProxyRuntime } from "./proxy";
 import type { SignInAttention } from "./attention";
 
-export type Capabilities = {
-  tools?: boolean;
-  disabledTools?: readonly string[];
-};
+export type Capabilities = { tools?: boolean; disabledTools?: readonly string[] };
 type Agent = AgentToolContext["agent"];
 type Runtime = {
   rt: ProxyRuntime;
   store: Store;
-  apply: (input: RpcInput<typeof change>) => Promise<{ url?: string; cancelled?: boolean }>;
+  apply: (input: RpcInput<typeof change>, by?: { agent?: boolean }) => Promise<{ url?: string; cancelled?: boolean }>;
   scopeOf: (agent: Agent, paseo: PaseoApi) => Promise<string | undefined>;
-  card: (agentId: string, data: z.infer<typeof signInCard.schema>) => void;
+  card: (agentId: string, item: { kind: string; version: number; key: string; data: Record<string, string> }) => void;
   signIns?: SignInAttention;
 };
 const mcp = z.string().describe("MCP ID, as returned by mcp_proxy_list");
+const where = z
+  .enum(["global", "project", "workspace"])
+  .optional()
+  .describe("Which definition to act on, when the ID exists in more than one. Default: the one this agent uses.");
 
 function who(agent: Agent) {
   return "agent " + (agent.title ? JSON.stringify(agent.title) : agent.id.slice(0, 8));
 }
-function describe(r: Row) {
-  return {
-    name: r.server.name,
-    displayName: r.server.displayName,
-    scope: r.scope ? "project" : "global",
-    status: r.status,
-    tools: r.tools.length,
-    server: r.server,
-  };
+// The scope a tool's `scope` argument names, seen from the agent's own scope.
+function target(rt: ProxyRuntime, scope: string, kind: "global" | "group" | "project" | "workspace") {
+  if (kind === "global" || kind === "group") return "";
+  const found = rt.chain(scope).find((s) => s && scopeKind(s) === kind);
+  if (found === undefined) throw Error("This agent has no " + kind + ".");
+  return found;
 }
-// A project definition replaces the global one with the same ID, as in sessions.
-function find(rt: ProxyRuntime, scope: string, name: string) {
-  const rows = rt.reconcile(scope).rows.filter((r) => r.server.name === name);
-  const row = rows.find((r) => r.scope) ?? rows[0];
-  if (!row) throw Error("No MCP with ID " + name + ". Call mcp_proxy_list to see the IDs.");
-  return row;
+// The definition the agent uses: workspace over project over global. `in` picks one scope instead.
+function find(rt: ProxyRuntime, scope: string, name: string, kind?: z.infer<typeof where>) {
+  const at = kind && target(rt, scope, kind);
+  const rows = rt
+    .reconcile(scope)
+    .rows.filter((r) => r.server.name === name && (at === undefined || r.scope === at))
+    .sort((a, b) => rt.rank(scope, b.scope) - rt.rank(scope, a.scope));
+  if (!rows[0])
+    throw Error("No MCP with ID " + name + (kind ? " in the " + kind : "") + ". Call mcp_proxy_list to see the IDs.");
+  return rows[0];
 }
-async function settle(rt: ProxyRuntime, scope: string, name: string) {
+async function settle(rt: ProxyRuntime, scope: string, name: string, kind?: z.infer<typeof where>) {
   let timer: NodeJS.Timeout | number | undefined;
   try {
-    const id = find(rt, scope, name).id;
+    const id = find(rt, scope, name, kind).id;
     await Promise.race([
       rt.connections.get(id)?.refresh(),
       new Promise((resolve) => {
         timer = setTimeout(resolve, 5000);
       }),
     ]);
-    return find(rt, scope, name);
+    return find(rt, scope, name, kind);
   } catch {
     return undefined;
   } finally {
@@ -71,6 +82,7 @@ export function loopback(signInUrl: string) {
 }
 function next(r?: Row) {
   if (!r) return "";
+  if (!r.trusted) return " It stays off until the user trusts it.";
   if (r.status === "Sign in required") return " Call mcp_proxy_sign_in to sign in.";
   if (r.status === "Key required") return " Save it again with key or keyEnv.";
   return "";
@@ -93,25 +105,50 @@ export function agentTools(runtime: Runtime, taken: Set<string>, capabilities?: 
       if (done) rt.log(where, name, done + " by " + who(agent));
       return { text };
     } catch (error) {
-      return {
-        isError: true,
-        text: action + " failed: " + (error instanceof Error ? error.message : String(error)),
-      };
+      return { isError: true, text: action + " failed: " + (error instanceof Error ? error.message : String(error)) };
     }
+  }
+  // How a row reads to an agent: where it is defined, and whether this agent gets it.
+  function describe(scope: string, r: Row, used: Set<string>) {
+    const kind = scopeKind(r.scope);
+    return {
+      name: r.server.name,
+      displayName: r.server.displayName,
+      scope: kind === "global" && r.server.groups ? "group" : kind,
+      ...(r.server.groups ? { groups: r.server.groups } : {}),
+      // This agent gets its tools: it wins for its ID here, is trusted and isn't disabled.
+      used: used.has(r.id) && r.trusted && !r.disabled,
+      trusted: r.trusted,
+      status: r.status,
+      tools: r.tools.length,
+      server: r.server,
+    };
   }
   const tools: AgentToolDefinition[] = [
     defineAgentTool({
       name: "mcp_proxy_list",
       title: "List MCPs",
       description:
-        "List the MCPs of MCP Proxy that this agent's workspace uses: ID, scope (global or project), status, " +
-        "tool count and definition. A project MCP replaces a global one with the same ID.",
+        "List the MCPs of MCP Proxy that reach this agent's workspace: ID, scope (global, group, project or " +
+        "workspace), whether this agent uses it, status, tool count and definition. A workspace MCP replaces a " +
+        "project or global one with the same ID, and a project MCP a global one. Also returns the groups and the " +
+        "group this workspace is in; global MCPs limited to groups reach only agents in those groups.",
       input: z.object({}),
       execute: async (_input, { agent, paseo }) => {
         const scope = await scopeOf(agent, paseo);
         if (scope === undefined) return { isError: true, text: "Cannot find this agent's workspace." };
         const { rows, errors } = rt.reconcile(scope);
-        const result = { mcps: rows.map(describe), errors };
+        const used = new Set(rt.effective(scope).map((r) => r.id));
+        let groups: { id: string; name: string }[] = [];
+        try {
+          groups = store.groups().map((g) => ({ id: g.name, name: groupName(g) }));
+        } catch {}
+        const result = {
+          group: rt.groupOf(scope)?.name ?? null,
+          groups,
+          mcps: rows.map((r) => describe(scope, r, used)),
+          errors,
+        };
         return { text: JSON.stringify(result), structuredContent: result };
       },
     }),
@@ -119,41 +156,80 @@ export function agentTools(runtime: Runtime, taken: Set<string>, capabilities?: 
       name: "mcp_proxy_save",
       title: "Add or update an MCP",
       description:
-        "Add an MCP to the global MCP Proxy config, or replace the one with the same ID. Every agent gets its " +
-        "tools. Use transport http (or auto) with an HTTPS URL for remote MCPs, and auth auto or oauth when the " +
+        "Add an MCP to MCP Proxy, or replace the one with the same ID in the same scope. scope global (the " +
+        "default) reaches every agent; group reaches agents whose workspace or project is in one of `groups`; " +
+        "project reaches every workspace of this project; workspace reaches only this workspace. A project or " +
+        "workspace MCP stays off until the user trusts it: they get a card in this chat when this turn ends. " +
+        "Use transport http (or auto) with an HTTPS URL for remote MCPs, and auth auto or oauth when the " +
         "provider signs in through a browser; then call mcp_proxy_sign_in. Use stdio with a command in target " +
         "and args for local MCPs. Prefer keyEnv or ${VAR} references in config over a raw key.",
       input: z.object({
         server: definition,
+        scope: z.enum(["global", "group", "project", "workspace"]).default("global"),
+        groups: z
+          .array(z.string())
+          .min(1)
+          .optional()
+          .describe("Group IDs, for scope group. Default: the group this workspace is in."),
         key: z.string().min(1).optional().describe("API key to store, for auth key without keyEnv"),
         clientSecret: z.string().trim().min(1).optional().describe("Client secret of a manual OAuth client"),
       }),
-      execute: ({ server, key, clientSecret }, { agent, paseo }) =>
+      execute: ({ server: given, scope: kind, groups, key, clientSecret }, { agent, paseo }) =>
         run(agent, paseo, "Save", async (scope) => {
-          const prev = store.load("").servers.find((s) => s.name === server.name);
-          await apply({
-            action: "save",
-            scope: "",
-            name: server.name,
-            id: prev ? digest("", prev) : undefined,
-            server,
-            key,
-            clientSecret,
-          });
-          const row = await settle(rt, "", server.name);
-          const shadowed = scope && find(rt, scope, server.name).scope ? " This project overrides it." : "";
+          const at = target(rt, scope, kind);
+          let server = given;
+          if (kind === "group") {
+            const chosen = groups ?? (rt.groupOf(scope) ? [rt.groupOf(scope)!.name] : undefined);
+            if (!chosen) throw Error("This workspace is in no group. Name the groups.");
+            server = { ...given, groups: chosen };
+          }
+          const prev = store.load(at).servers.find((s) => s.name === server.name);
+          await apply(
+            {
+              action: "save",
+              scope: at,
+              name: server.name,
+              id: prev ? digest(at, prev) : undefined,
+              server,
+              key,
+              clientSecret,
+            },
+            { agent: true },
+          );
+          const where = at ? scopeKind(at) : kind;
+          const row = await settle(rt, scope, server.name, at ? (where as "project" | "workspace") : "global");
+          const title = server.displayName ?? server.name;
+          if (row && !row.trusted)
+            card(agent.id, {
+              ...trustCard,
+              key: row.scope + "\n" + row.server.name,
+              data: { scope: row.scope, name: row.server.name, title, id: row.id },
+            });
+          const winner = rt.effective(scope).find((r) => r.server.name === server.name);
+          const notes = [
+            row && !row.trusted
+              ? "It stays off until the user trusts it: when this turn ends they get a card in this chat. Call " +
+                "mcp_proxy_sign_in after that if it needs sign-in."
+              : next(row).trim(),
+            winner && row && winner.id !== row.id
+              ? "A more specific " + scopeKind(winner.scope) + " MCP with this ID wins here."
+              : "",
+            server.groups && !winner
+              ? "This workspace is not in " + server.groups.join(", ") + ", so this agent doesn't get it."
+              : "",
+          ].filter(Boolean);
           return {
-            scope: "",
+            scope: at,
             name: server.name,
             done: prev ? "Updated" : "Added",
             text:
               (prev ? "Updated " : "Added ") +
               server.name +
+              (server.groups ? " for groups " + server.groups.join(", ") : at ? " to this " + where : "") +
               ". Status: " +
               (row?.status ?? "Connecting") +
               "." +
-              shadowed +
-              next(row),
+              (notes.length ? " " + notes.join(" ") : ""),
           };
         }),
     }),
@@ -161,17 +237,22 @@ export function agentTools(runtime: Runtime, taken: Set<string>, capabilities?: 
       name: "mcp_proxy_change",
       title: "Connect, disconnect, enable, disable or remove an MCP",
       description:
-        "connect or disconnect an MCP, enable or disable it on this daemon, remove a global MCP with its " +
-        "saved credentials, or cancel a sign-in that is waiting for the user.",
+        "connect or disconnect an MCP, enable or disable it on this daemon, remove it with its saved " +
+        "credentials, or cancel a sign-in that is waiting for the user. Acts on the definition this agent uses " +
+        "unless scope names another.",
       input: z.object({
         name: mcp,
         action: z.enum(["connect", "disconnect", "enable", "disable", "remove", "cancel"]),
+        scope: where,
       }),
-      execute: ({ name, action }, { agent, paseo }) =>
+      execute: ({ name, action, scope: kind }, { agent, paseo }) =>
         run(agent, paseo, action[0].toUpperCase() + action.slice(1), async (scope) => {
+          const row = find(rt, scope, name, kind);
           if (action === "cancel") {
-            const row = find(rt, scope, name);
-            const { cancelled } = await apply({ action: "cancelLogin", scope: row.scope, name, id: row.id });
+            const { cancelled } = await apply(
+              { action: "cancelLogin", scope: row.scope, name, id: row.id },
+              { agent: true },
+            );
             return {
               scope: row.scope,
               name,
@@ -181,23 +262,66 @@ export function agentTools(runtime: Runtime, taken: Set<string>, capabilities?: 
                 : "No sign-in to " + name + " is waiting. Nothing to cancel.",
             };
           }
-          const row =
-            action === "remove" ? rt.reconcile("").rows.find((r) => r.server.name === name) : find(rt, scope, name);
-          if (!row) throw Error("No global MCP with ID " + name + ". Project MCPs are removed from the project file.");
-          await apply({ action, scope: row.scope, name, id: row.id });
-          const after = action === "remove" ? undefined : await settle(rt, row.scope, name);
-          const done = {
-            connect: "Connected",
-            disconnect: "Disconnected",
-            enable: "Enabled",
-            disable: "Disabled",
-          };
+          await apply({ action, scope: row.scope, name, id: row.id }, { agent: true });
+          const at = scopeKind(row.scope);
+          const after = action === "remove" ? undefined : await settle(rt, scope, name, at);
+          const done = { connect: "Connected", disconnect: "Disconnected", enable: "Enabled", disable: "Disabled" };
           return {
             scope: row.scope,
             name,
             done: action === "remove" ? "Removed" : done[action],
             text:
-              action === "remove" ? "Removed " + name + "." : name + " status: " + after?.status + "." + next(after),
+              action === "remove"
+                ? "Removed " + (row.scope ? "the " + at + " MCP " : "") + name + "."
+                : name + " status: " + after?.status + "." + next(after),
+          };
+        }),
+    }),
+    defineAgentTool({
+      name: "mcp_proxy_join_group",
+      title: "Ask to put this workspace in a group",
+      description:
+        "Ask the user to put this workspace (or its whole project) in a group, so its agents get that group's " +
+        "MCPs. Nothing changes until the user presses the button on the card they get in this chat when this " +
+        "turn ends. A workspace's own group wins over its project's.",
+      input: z.object({
+        group: z.string().describe("Group ID or name, as mcp_proxy_list returns them"),
+        scope: z.enum(["workspace", "project"]).default("workspace"),
+      }),
+      execute: ({ group, scope: kind }, { agent, paseo }) =>
+        run(agent, paseo, "Group request", async (scope) => {
+          const at = target(rt, scope, kind);
+          const g = store.groups().find((g) => g.name === group || groupName(g).toLowerCase() === group.toLowerCase());
+          if (!g)
+            throw Error(
+              "No group " +
+                group +
+                ". Groups: " +
+                store
+                  .groups()
+                  .map((g) => groupName(g))
+                  .join(", ") +
+                ".",
+            );
+          const title =
+            kind === "workspace"
+              ? rt.workspaces.get(at)?.name || "this workspace"
+              : at.split(/[\\/]/).filter(Boolean).pop() || at;
+          card(agent.id, {
+            ...groupCard,
+            key: at,
+            data: { scope: at, title, group: g.name, groupTitle: groupName(g) },
+          });
+          return {
+            scope: "",
+            name: g.name,
+            done: "",
+            text:
+              "When this turn ends, the user gets a card in this chat to put " +
+              (kind === "workspace" ? "this workspace" : "this project") +
+              " in " +
+              groupName(g) +
+              ". Nothing changes until they press it. New agents there get the group's MCPs after that.",
           };
         }),
     }),
@@ -208,19 +332,14 @@ export function agentTools(runtime: Runtime, taken: Set<string>, capabilities?: 
         "Start the browser sign-in of an MCP and return the link. When this turn ends, the user gets a card in " +
         "this chat with a button that opens the sign-in page. The card turns to connected when sign-in completes. The link " +
         "expires in ten minutes.",
-      input: z.object({ name: mcp }),
-      execute: ({ name }, { agent, paseo }) =>
+      input: z.object({ name: mcp, scope: where }),
+      execute: ({ name, scope: kind }, { agent, paseo }) =>
         run(agent, paseo, "Sign-in", async (scope) => {
-          const row = find(rt, scope, name);
-          const { url } = await apply({
-            action: "login",
-            scope: row.scope,
-            name,
-            id: row.id,
-          });
+          const row = find(rt, scope, name, kind);
+          const { url } = await apply({ action: "login", scope: row.scope, name, id: row.id }, { agent: true });
           if (!url) throw Error("No sign-in page");
           const title = row.server.displayName ?? name;
-          card(agent.id, { scope: row.scope, name, title, url });
+          card(agent.id, { ...signInCard, key: row.scope + "\n" + name, data: { scope: row.scope, name, title, url } });
           void signIns?.asked(name, { id: row.id, agentId: agent.id, title, paste: loopback(url) });
           return {
             scope: row.scope,
@@ -248,18 +367,13 @@ export function agentTools(runtime: Runtime, taken: Set<string>, capabilities?: 
       input: z.object({
         name: mcp,
         callback: z.string().describe("Full callback URL from the browser address bar"),
+        scope: where,
       }),
-      execute: ({ name, callback }, { agent, paseo }) =>
+      execute: ({ name, callback, scope: kind }, { agent, paseo }) =>
         run(agent, paseo, "Sign-in", async (scope) => {
-          const row = find(rt, scope, name);
-          await apply({
-            action: "finishLogin",
-            scope: row.scope,
-            name,
-            id: row.id,
-            callback,
-          });
-          const after = await settle(rt, row.scope, name);
+          const row = find(rt, scope, name, kind);
+          await apply({ action: "finishLogin", scope: row.scope, name, id: row.id, callback }, { agent: true });
+          const after = await settle(rt, scope, name, scopeKind(row.scope));
           return {
             scope: row.scope,
             name,
