@@ -205,6 +205,7 @@ export class ProxyRuntime {
           const terms = (input as { query: string }).query.toLowerCase().split(/\W+/).filter(Boolean);
           await this.ready(scope);
           const matches = this.available(scope)
+            .filter((m) => !taken.has(m.name))
             .map((m) => {
               const text = [m.name, m.mcp, m.tool.description ?? ""].join(" ").toLowerCase();
               return { m, score: terms.filter((t) => text.includes(t)).length };
@@ -228,7 +229,7 @@ export class ProxyRuntime {
         execute: async (input, { signal }) => {
           const { name, arguments: args } = input as { name: string; arguments: Record<string, unknown> };
           await this.ready(scope);
-          const m = this.available(scope).find((m) => m.name === name);
+          const m = this.available(scope).find((m) => m.name === name && !taken.has(name));
           if (!m) return { isError: true, text: "MCP tool unavailable. Search again." };
           return this.invoke(scope, m.c, m.tool.name, args, signal, via);
         },

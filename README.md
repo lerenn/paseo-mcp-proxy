@@ -61,11 +61,11 @@ On a headless daemon, the browser usually cannot reach its loopback callback. To
 { "oauthCallback": { "url": "https://dev-box.example.ts.net/mcp-callback", "port": 43128 } }
 ```
 
-Unless a manual client specifies its own `redirectUri`, each sign-in registers `url` as its redirect URI, and a listener on `host:port` (default host `127.0.0.1`) opens only while a sign-in is pending. Sign-ins share it, so they can run at the same time. The listener answers only the path of `url` (404 for anything else); if the proxy strips its prefix, set `path` to what the listener receives, such as `"/"`. The `state` check still applies. Set `host` only to bind another interface, such as a tailnet address. Manual clients use this URL instead of their port, so register it with the provider. Project files accept but ignore the field. The paste fallback keeps working.
+Unless a manual client specifies its own `redirectUri`, each sign-in registers `url` as its redirect URI, and a listener on `host:port` (default host `127.0.0.1`) opens only while a sign-in is pending. Sign-ins share it, so they can run at the same time. The listener answers only the path of `url` and the subpaths of pending sign-ins (404 for anything else); if the proxy strips its prefix, set `path` to what the listener receives, such as `"/"`. The `state` check still applies. Set `host` only to bind another interface, such as a tailnet address. Manual clients use this URL instead of their port, so register it with the provider. Project files accept but ignore the field. The paste fallback keeps working.
 
 A manual client can also set, in config.json, `scopes` (sent as `scope` on the authorization request, in place of the scopes the server advertises) and `authorizeParams` (extra authorization query parameters, for providers that want a workspace hint or user scopes under their own parameter name). Sign-in sets `client_id`, `redirect_uri`, `state`, `response_type`, `scope`, `resource` and `code_challenge*` itself, so `authorizeParams` can't. Changing either requires a new sign-in. The screen keeps both when you edit the MCP.
 
-If the app registered a different redirect URI, set `redirectUri` to it instead of `port`. It is sent verbatim. A plain `http` loopback URI (`127.0.0.1`, `localhost` or `[::1]`) also sets the host, port and path the callback listener uses, for example `"redirectUri": "http://127.0.0.1:8090/oauth/callback"`. For any other URI, or when the browser can't reach the daemon, paste the complete redirect URL into **Callback URL** as usual; it must match this URI.
+If the app registered a different redirect URI, set `redirectUri` to it instead of `port`. It is sent verbatim. A redirect URI at the shared `oauthCallback` address or under its path (for example `https://dev-box.example.ts.net/mcp-callback/acme`) uses the shared listener. Otherwise, a plain `http` loopback URI (`127.0.0.1`, `localhost` or `[::1]`) also sets the host, port and path the callback listener uses, for example `"redirectUri": "http://127.0.0.1:8090/oauth/callback"`. For any other URI, or when the browser can't reach the daemon, paste the complete redirect URL into **Callback URL** as usual; it must match this URI.
 
 ```json
 "oauthClient": {
@@ -116,7 +116,7 @@ Set `"agentTools": true` in the global config.json to let agents manage MCPs fro
 - `mcp_proxy_list` lists the MCPs this workspace uses, with scope, status, tool count and definition.
 - `mcp_proxy_save` adds a global MCP or replaces the one with the same ID. It takes the same definition as config.json, plus an optional `key` or `clientSecret`.
 - `mcp_proxy_change` connects, disconnects, enables, disables or removes an MCP, or cancels a sign-in that is waiting.
-- `mcp_proxy_sign_in` starts a browser sign-in and, when the turn ends, puts a card in the agent's chat. The card has a button that opens the sign-in page, and shows **Connected** with the tool count when sign-in completes. **Cancel** stops a waiting sign-in and closes its callback listener. If the link expires, **New link** starts again; after a cancel, **Sign in again** does.
+- `mcp_proxy_sign_in` starts a browser sign-in and, when the turn ends, puts a card in the agent's chat. The card has a button that opens the sign-in page, and shows **Connected** with the tool count when sign-in completes. **Cancel** stops a waiting sign-in. A shared callback listener stays open until the last sign-in ends. If the link expires, **New link** starts again; after a cancel, **Sign in again** does.
 - `mcp_proxy_finish_sign_in` finishes a sign-in with the callback URL from the browser, when the browser cannot reach the daemon.
 
 While a sign-in an agent started is waiting, MCP Proxy also offers it to an attention plugin, if one is installed that serves `follow.attention-set`: one item per MCP, naming the agent that asked last. Its button opens a fresh sign-in link on every press (`mcp-proxy.sign-in-link`), takes the pasted callback address when the redirect is loopback, and removing the item cancels the sign-in (`mcp-proxy.cancel-sign-in`). The item holds only the MCP ID and plain words, and clears once the MCP is connected. Without such a plugin nothing changes.
@@ -148,3 +148,9 @@ Example config.json with three independent servers
 ```
 
 Only referenced values are resolved. Use `keyEnv` or `secretEnv` for credentials and `env` for child variables. Plain literals in config.json are shared with the repository. Avoid secrets in URLs, client IDs, arguments and agent instructions. OAuth sign-in and refresh tokens remain daemon-local. A global definition always uses global sources, even when inherited by a project.
+
+## Agent tool compatibility
+
+The proxy skips background agents, history opens and sessions where Paseo disables tools. When the host supplies `capabilities.disabledTools`, it excludes those names from direct tools, search results and calls through `mcp_call`. Older hosts can omit capabilities.
+
+Paseo plugin SDK 0.17.0 supports text, structured data and an error flag in `AgentToolResult`. Agents receive MCP content blocks (including images and resources) as JSON text alongside any upstream structured data. Native images and resources need SDK and host support. The MCP endpoint already forwards the original content blocks.

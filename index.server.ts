@@ -88,15 +88,13 @@ export default function contribute(
         .catch(() => {});
   });
   server.addHook("agent.open.before", async ({ request }, { paseo }) => {
-    if (request.purpose === "history") return;
+    // Older hosts omit capabilities and always deliver attached tools.
+    const capabilities = (request as { capabilities?: Capabilities }).capabilities;
+    if (request.purpose === "history" || request.background || capabilities?.tools === false) return;
     const scope = await scopeOf(request, paseo);
     if (scope === undefined) return;
-    const taken = new Set(request.tools.map((t) => t.name));
-    // Older hosts send no capabilities and always deliver attached tools.
-    const capabilities = (request as { capabilities?: Capabilities }).capabilities;
-    const managed = agentsManage(request)
-      ? agentTools({ rt, store, apply, scopeOf, card, signIns }, taken, capabilities)
-      : [];
+    const taken = new Set([...request.tools.map((t) => t.name), ...(capabilities?.disabledTools ?? [])]);
+    const managed = agentsManage() ? agentTools({ rt, store, apply, scopeOf, card, signIns }, taken) : [];
     const { tools, instructions } = await rt.session(scope, taken);
     return {
       ...request,
@@ -113,8 +111,7 @@ export default function contribute(
     if (scope && !rt.projects.has(scope)) throw Error("Unknown project");
     return { ...rt.reconcile(scope, overview), projectNames, unnamedKeys, callback: rt.callbacks.config()?.url };
   });
-  function agentsManage(request: { background?: boolean }) {
-    if (request.background) return false;
+  function agentsManage() {
     try {
       return !!store.load("").agentTools;
     } catch {

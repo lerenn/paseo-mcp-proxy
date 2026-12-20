@@ -273,7 +273,10 @@ it("cancels a waiting sign-in, closes its loopback listener and says when nothin
     name: "acme-docs",
     callback: redirect + "?code=ok&state=" + url.searchParams.get("state"),
   });
-  expect(late).toEqual({ isError: true, text: "Sign-in failed: This sign-in expired or was cancelled. Start a new sign-in." });
+  expect(late).toEqual({
+    isError: true,
+    text: "Sign-in failed: This sign-in expired or was cancelled. Start a new sign-in.",
+  });
 
   // The card's Cancel button uses the same RPC, and a new sign-in clears the cancelled state.
   await call(tools, "mcp_proxy_sign_in", { name: "acme-docs" });
