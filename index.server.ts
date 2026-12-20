@@ -81,13 +81,11 @@ export default function contribute(
   }
   const tick = () => {
     rt.reconcile("", true);
+    void signIns.sync();
     endpoint.sync();
   };
   tick();
-  const timer = setInterval(() => {
-    tick();
-    void signIns.sync();
-  }, 3000);
+  const timer = setInterval(tick, 3000);
   server.addHook("workspace.create.after", async (_event, { paseo }) => {
     last = 0;
     await discover(paseo);

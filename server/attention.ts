@@ -37,31 +37,32 @@ export class SignInAttention {
     this.reporter = new AttentionReporter({ source: SOURCE, call, setTimer });
   }
   // A second ask for the same MCP names the latest agent; still one item.
-  asked(name: string, entry: Pending) {
-    this.pending.set(name, entry);
+  asked(entry: Pending) {
+    this.pending.set(entry.id, entry);
     return this.sync();
   }
   // A fresh link from the row: a loopback redirect now asks for the pasted address too.
   relinked(id: string, paste: boolean) {
-    for (const entry of this.pending.values()) if (entry.id === id) entry.paste = paste;
+    const entry = this.pending.get(id);
+    if (entry) entry.paste = paste;
     return this.sync();
   }
   forget(id: string) {
-    for (const [name, entry] of this.pending) if (entry.id === id) this.pending.delete(name);
+    this.pending.delete(id);
     return this.sync();
   }
   // Drops what no longer waits (connected, removed, disabled), then sends the set when it changed.
   sync() {
-    for (const [name, entry] of this.pending) {
+    for (const [id, entry] of this.pending) {
       const c = this.rt.connections.get(entry.id);
-      if (!c || c.status === "Connected") this.pending.delete(name);
+      if (!c || c.status === "Connected") this.pending.delete(id);
     }
     if (!this.used && this.pending.size === 0) return Promise.resolve();
     this.used = true;
     return this.reporter.update(this.items());
   }
   items(): AttentionItem[] {
-    return [...this.pending].map(([name, entry]) => {
+    return [...this.pending].map(([id, entry]) => {
       const failed = !!this.rt.connections.get(entry.id)?.signInFailure;
       // Rows are short. A failed sign-in no longer waits for a code, so its row has no field; pressing Sign in brings
       // it back with the new link. Beside a field the title has room for about 18 characters and the detail for
@@ -74,7 +75,7 @@ export class SignInAttention {
           : "Sign in to " + entry.title;
       const detail = field ? undefined : failed ? RETRY : WAITING;
       return {
-        key: "sign-in:" + name,
+        key: "sign-in:" + id,
         ...(entry.agentId ? { agentId: entry.agentId } : {}),
         title: title.slice(0, 120),
         ...(detail ? { detail } : {}),
