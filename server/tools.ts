@@ -16,6 +16,7 @@ import {
 import { digest, type Store } from "./store";
 import type { ProxyRuntime } from "./proxy";
 import type { SignInAttention } from "./attention";
+import { askKey, type NextStep } from "./next-step";
 
 export type Capabilities = { tools?: boolean; disabledTools?: readonly string[] };
 type Agent = AgentToolContext["agent"];
@@ -26,7 +27,12 @@ type Runtime = {
   scopeOf: (agent: Agent, paseo: PaseoApi) => Promise<string | undefined>;
   card: (agentId: string, item: { kind: string; version: number; key: string; data: Record<string, string> }) => void;
   signIns?: SignInAttention;
+  nextStep?: NextStep;
 };
+// What the agent does after a step that waits for the user. MCP Proxy takes the next step and tells it.
+const endTurn =
+  "End your turn: MCP Proxy messages you here when it is done. Don't ask the user to tell you, and don't park a " +
+  "task or a Done button for it.";
 const mcp = z.string().describe("MCP ID, as returned by mcp_proxy_list");
 const where = z
   .enum(["global", "project", "workspace"])
@@ -89,7 +95,7 @@ function next(r?: Row) {
 }
 
 export function agentTools(runtime: Runtime, taken: Set<string>) {
-  const { rt, store, apply, scopeOf, card, signIns } = runtime;
+  const { rt, store, apply, scopeOf, card, signIns, nextStep } = runtime;
   // An open session retains its tools after the owner revokes access.
   function authorized() {
     try {
@@ -168,10 +174,14 @@ export function agentTools(runtime: Runtime, taken: Set<string>) {
         "Add an MCP to MCP Proxy, or replace the one with the same ID in the same scope. scope global (the " +
         "default) reaches every agent; group reaches agents whose workspace or project is in one of `groups`; " +
         "project reaches every workspace of this project; workspace reaches only this workspace. A project or " +
-        "workspace MCP stays off until the user trusts it: they get a card in this chat when this turn ends. " +
+        "workspace MCP stays off until the user trusts it: they get a card in this chat when this turn ends; once " +
+        "they trust it, MCP Proxy starts its sign-in itself and messages you how it went. " +
         "Use transport http (or auto) with an HTTPS URL for remote MCPs, and auth auto or oauth when the " +
-        "provider signs in through a browser; then call mcp_proxy_sign_in. Use stdio with a command in target " +
-        "and args for local MCPs. Prefer keyEnv or ${VAR} references in config over a raw key.",
+        "provider signs in through a browser; then call mcp_proxy_sign_in (not needed after a trust card). For " +
+        "OAuth, list the scopes you need in scopes: without them the provider picks, often read-only. It works with " +
+        "dynamic client registration, so no manual client is needed for it. Changing only scopes keeps the trust " +
+        "and needs a new sign-in. Use stdio with a command in target and args for local MCPs. Prefer keyEnv or " +
+        "${VAR} references in config over a raw key.",
       input: z.object({
         server: definition,
         scope: z.enum(["global", "group", "project", "workspace"]).default("global"),
@@ -193,6 +203,10 @@ export function agentTools(runtime: Runtime, taken: Set<string>) {
             server = { ...given, groups: chosen };
           }
           const prev = store.load(at).servers.find((s) => s.name === server.name);
+          let wasTrusted = false;
+          try {
+            wasTrusted = !!at && !!prev && store.trusted(store.approval(at, prev));
+          } catch {}
           await apply(
             {
               action: "save",
@@ -208,18 +222,31 @@ export function agentTools(runtime: Runtime, taken: Set<string>) {
           const where = at ? scopeKind(at) : kind;
           const row = await settle(rt, scope, server.name, at ? (where as "project" | "workspace") : "global");
           const title = server.displayName ?? server.name;
-          if (row && !row.trusted)
+          if (row && !row.trusted) {
+            nextStep?.asked(askKey(row.scope, row.server.name), "trust", agent.id, title);
             card(agent.id, {
               ...trustCard,
               key: row.scope + "\n" + row.server.name,
               data: { scope: row.scope, name: row.server.name, title, id: row.id },
             });
+          }
           const winner = rt.effective(scope).find((r) => r.server.name === server.name);
+          // A scope-only change of a trusted workspace or project MCP keeps its trust (see keepsTrust).
+          const kept = wasTrusted && !!row?.trusted && JSON.stringify(prev) !== JSON.stringify(server);
           const notes = [
-            row && !row.trusted
-              ? "It stays off until the user trusts it: when this turn ends they get a card in this chat. Call " +
-                "mcp_proxy_sign_in after that if it needs sign-in."
-              : next(row).trim(),
+            kept
+              ? "Only its scopes changed, so it stays trusted." +
+                (row!.status === "Sign in required"
+                  ? " Call mcp_proxy_sign_in so the user approves the new scopes."
+                  : "")
+              : "",
+            kept
+              ? ""
+              : row && !row.trusted
+                ? "It stays off until the user trusts it: when this turn ends they get a card in this chat. Once " +
+                  "they do, MCP Proxy starts the sign-in itself if it needs one. " +
+                  endTurn
+                : next(row).trim(),
             winner && row && winner.id !== row.id
               ? "A more specific " + scopeKind(winner.scope) + " MCP with this ID wins here."
               : "",
@@ -338,9 +365,10 @@ export function agentTools(runtime: Runtime, taken: Set<string>) {
       name: "mcp_proxy_sign_in",
       title: "Sign in to an MCP",
       description:
-        "Start the browser sign-in of an MCP and return the link. When this turn ends, the user gets a card in " +
-        "this chat with a button that opens the sign-in page. The card turns to connected when sign-in completes. The link " +
-        "expires in ten minutes.",
+        "Start the browser sign-in of an MCP. When this turn ends, the user gets a card in this chat with a button " +
+        "that opens the sign-in page; the link expires in ten minutes. When the sign-in ends, MCP Proxy messages " +
+        "you here: connected with its tool count, failed with the reason, or cancelled. " +
+        endTurn,
       input: z.object({ name: mcp, scope: where }),
       execute: ({ name, scope: kind }, { agent, paseo }) =>
         run(agent, paseo, "Sign-in", async (scope) => {
@@ -348,21 +376,22 @@ export function agentTools(runtime: Runtime, taken: Set<string>) {
           const { url } = await apply({ action: "login", scope: row.scope, name, id: row.id }, { agent: true });
           if (!url) throw Error("No sign-in page");
           const title = row.server.displayName ?? name;
+          nextStep?.asked(askKey(row.scope, name), "signIn", agent.id, title);
           card(agent.id, { ...signInCard, key: row.scope + "\n" + name, data: { scope: row.scope, name, title, url } });
           void signIns?.asked({ id: row.id, agentId: agent.id, title, paste: loopback(url) });
           return {
             scope: row.scope,
             name,
             done: "Sign-in started",
+            // The card carries the link; the chat never shows its state value.
             text:
-              "When this turn ends, the user gets a card in this chat that opens the sign-in page. Sign-in page for " +
+              "When this turn ends, the user gets a card in this chat that opens the sign-in page for " +
               title +
-              ": " +
-              url +
-              "\nAgents opened after sign-in get its tools." +
+              ". MCP Proxy messages you here when the sign-in ends. " +
+              endTurn +
               (loopback(url)
-                ? " If the browser cannot reach the daemon after consent, ask the user for the full address from " +
-                  "the browser and call mcp_proxy_finish_sign_in."
+                ? " If the user pastes the address their browser showed after consent, call " +
+                  "mcp_proxy_finish_sign_in with it."
                 : ""),
           };
         }),

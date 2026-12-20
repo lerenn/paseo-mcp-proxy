@@ -100,19 +100,25 @@ function plugin(
     call?: CallPlugin;
     setTimer?: (run: () => void, ms: number) => { cancel(): void };
     workspaces?: Record<string, Place>;
+    // Reuse a daemon home, as after a restart.
+    dir?: string;
+    // Agents Paseo no longer knows, and archived ones.
+    gone?: string[];
+    archived?: string[];
   } = {},
 ) {
-  const dir = mkdtempSync(join(tmpdir(), "tools-"));
-  cleanup.push(() => rmSync(dir, { recursive: true, force: true }));
+  const dir = deps.dir ?? mkdtempSync(join(tmpdir(), "tools-"));
+  if (!deps.dir) cleanup.push(() => rmSync(dir, { recursive: true, force: true }));
   const store = new Store(dir);
   const hooks = new Map<string, Function>();
   const handlers = new Map<unknown, Function>();
   return import("../index.server").then(({ default: contribute }) => {
     const previous = process.env.PASEO_HOME;
     process.env.PASEO_HOME = dir;
+    let stop: () => void;
     try {
       cleanup.push(
-        contribute(
+        (stop = contribute(
           {
             handle(contract: unknown, fn: Function) {
               handlers.set(contract, fn);
@@ -122,17 +128,34 @@ function plugin(
             },
           } as unknown as PluginServerContext,
           { call: deps.call ?? consumer("absent").call, setTimer: deps.setTimer },
-        ),
+        )),
       );
     } finally {
       if (previous === undefined) delete process.env.PASEO_HOME;
       else process.env.PASEO_HOME = previous;
     }
     const cards: unknown[] = [];
+    // Messages the proxy sent to agents.
+    const sent: Array<{ id: string; text: string; options: unknown }> = [];
     const paseo = {
       projects: { list: async () => ({ projects: [] }) },
       workspaces: { ref: (id: string) => ({ refresh: async () => deps.workspaces?.[id] ?? null }) },
-      agents: { ref: (id: string) => ({ timeline: { append: async (item: unknown) => cards.push({ id, item }) } }) },
+      agents: {
+        ref: (id: string) => ({
+          timeline: { append: async (item: unknown) => cards.push({ id, item }) },
+          refresh: async () =>
+            deps.gone?.includes(id)
+              ? null
+              : {
+                  agent: {
+                    id,
+                    status: "idle",
+                    archivedAt: deps.archived?.includes(id) ? "2026-01-01T00:00:00Z" : null,
+                  },
+                },
+          send: async (text: string, options: unknown) => void sent.push({ id, text, options }),
+        }),
+      },
     };
     const agent = { id: "agent-1234567", title: "Docs helper", workspaceId: null, cwd: "/example/app" };
     const ctx = { paseo, agent, signal: new AbortController().signal };
@@ -165,7 +188,7 @@ function plugin(
         turnEnd: () => hooks.get("agent.turn.after")!({ agent: me, turnId: "turn" }, here),
       };
     };
-    return { dir, store, open, call, cards, rpc, turnEnd, inWorkspace };
+    return { dir, store, open, call, cards, sent, rpc, turnEnd, inWorkspace, stop: () => stop() };
   });
 }
 const names = (tools: AgentToolDefinition[]) => tools.map((t) => t.name).filter((n) => n.startsWith("mcp_proxy_"));
@@ -744,4 +767,188 @@ it("blocks existing sessions from listing or adding commands after opt-out", asy
   expect((await call(tools, "mcp_proxy_save", { server })).text).toBe("Agent management is disabled.");
   expect((await call(tools, "mcp_proxy_list", {})).isError).toBe(true);
   expect(store.load("").servers).toEqual([]);
+});
+
+describe("the proxy takes the next step and tells the agent that asked", () => {
+  const root = mkdtempSync(join(tmpdir(), "next-"));
+  afterAll(() => rmSync(root, { recursive: true, force: true }));
+  const places = { "ws-a": { projectRootPath: root, workspaceDirectory: join(root, "a"), name: "Site" } };
+  type Card = { id: string; item: { kind: string; data: { scope: string; name: string; id: string; url: string } } };
+  async function setup(extra: Parameters<typeof plugin>[0] = {}) {
+    const p = await plugin({ workspaces: places, ...extra });
+    p.store.write("", { servers: [], disabled: [], agentTools: true, toolMode: "search" });
+    return p;
+  }
+  const allow = (url: string) =>
+    fetch(new URL(url).searchParams.get("redirect_uri") + "?code=ok&state=" + new URL(url).searchParams.get("state"));
+  const deny = (url: string) =>
+    fetch(
+      new URL(url).searchParams.get("redirect_uri") +
+        "?error=access_denied&state=" +
+        new URL(url).searchParams.get("state"),
+    );
+  // Adds a workspace OAuth MCP the way an agent does, and returns its trust card.
+  async function added(p: Awaited<ReturnType<typeof setup>>, target: string, server: object = {}) {
+    const site = p.inWorkspace("ws-a", "agent-site");
+    const tools = await site.open();
+    const saved = await site.call(tools, "mcp_proxy_save", {
+      server: { name: "cloud", displayName: "Cloud", transport: "http", target, auth: "oauth", ...server },
+      scope: "workspace",
+    });
+    await site.turnEnd();
+    const trust = (p.cards as Card[]).filter((c) => c.item.kind === "trust").at(-1)!;
+    return { site, tools, saved, trust };
+  }
+  const trustIt = (p: Awaited<ReturnType<typeof setup>>, trust: Card) =>
+    p.rpc(change, { action: "trust", scope: trust.item.data.scope, name: "cloud", id: trust.item.data.id });
+  const signInCards = (p: { cards: unknown[] }) => (p.cards as Card[]).filter((c) => c.item.kind === "sign-in");
+
+  it("trust starts the sign-in with its card, and the agent hears once when it connects", async () => {
+    const p = await setup();
+    const target = await oauthMcp();
+    const { saved, trust } = await added(p, target, { scopes: ["docs:read", "docs:write"] });
+    // The agent is told to end its turn and wait for the proxy, not to ask the user to report back.
+    expect(saved.text).toContain("MCP Proxy starts the sign-in itself");
+    expect(saved.text).toContain("Don't ask the user to tell you");
+    await trustIt(p, trust);
+    // A second press, or a stale card, starts nothing more.
+    await trustIt(p, trust).catch(() => {});
+    await expect.poll(() => signInCards(p).length).toBe(1);
+    await new Promise((r) => setTimeout(r, 300));
+    expect(signInCards(p)).toHaveLength(1);
+    const [card] = signInCards(p);
+    expect(card.id).toBe("agent-site");
+    // Scopes reach the consent page with dynamic client registration, no manual client.
+    expect(new URL(card.item.data.url).searchParams.get("scope")).toBe("docs:read docs:write");
+    expect(p.sent).toEqual([]);
+    expect(await (await allow(card.item.data.url)).text()).toContain("Connected");
+    // A replayed callback changes nothing.
+    await allow(card.item.data.url).catch(() => {});
+    await expect.poll(() => p.sent.length).toBe(1);
+    await new Promise((r) => setTimeout(r, 300));
+    expect(p.sent).toEqual([
+      {
+        id: "agent-site",
+        text:
+          "MCP Proxy: the user signed in to Cloud. It is connected with 1 tool, which you can reach now through " +
+          "mcp_search and mcp_call. Continue the task that needed it.",
+        options: { activeTurnBehavior: "queue" },
+      },
+    ]);
+  });
+
+  it("tells the agent when the user cancels or the provider declines, once each", async () => {
+    const p = await setup();
+    const { trust } = await added(p, await oauthMcp());
+    await trustIt(p, trust);
+    await expect.poll(() => signInCards(p).length).toBe(1);
+    const row = async () => (await p.rpc(read, { scope: "workspace:ws-a" })).rows[0];
+    await p.rpc(change, { action: "cancelLogin", scope: "workspace:ws-a", name: "cloud", id: (await row()).id });
+    await p.rpc(change, { action: "cancelLogin", scope: "workspace:ws-a", name: "cloud", id: (await row()).id });
+    await expect
+      .poll(() => p.sent.map((m) => m.text))
+      .toEqual(["MCP Proxy: the user cancelled the sign-in to Cloud. Don't start it again unless they ask."]);
+    // The card's "Sign in again", then Deny on the consent page: the sign-in ends now, not when the link expires.
+    const { url } = await p.rpc(change, {
+      action: "login",
+      scope: "workspace:ws-a",
+      name: "cloud",
+      id: (await row()).id,
+    });
+    // A refusal carrying another sign-in's state is ignored.
+    await fetch(new URL(url).searchParams.get("redirect_uri") + "?error=access_denied&state=other");
+    expect((await row()).status).toBe("Signing in");
+    expect(await (await deny(url)).text()).toBe("Sign-in declined. Return to Paseo.");
+    await deny(url).catch(() => {});
+    await expect.poll(() => p.sent.length).toBe(2);
+    expect(p.sent[1].text).toBe(
+      "MCP Proxy: the sign-in to Cloud failed: the provider declined the sign-in (access_denied). The card in this " +
+        "chat offers a new link; don't start another sign-in unless the user asks.",
+    );
+    expect((await row()).status).toBe("Sign in required");
+  });
+
+  it("still reaches the agent after a restart in the middle of its sign-in", async () => {
+    const first = await setup();
+    const target = await oauthMcp();
+    const tools = await first.open();
+    await first.call(tools, "mcp_proxy_save", {
+      server: { name: "docs", displayName: "Docs", transport: "http", target, auth: "oauth" },
+    });
+    const started = await first.call(tools, "mcp_proxy_sign_in", { name: "docs" });
+    expect(started.text).toContain("MCP Proxy messages you here when the sign-in ends");
+    // The tool's answer carries no link: the card does.
+    expect(started.text).not.toContain("http");
+    first.stop();
+    // The sign-in died with the old process; the card's "New link" starts a fresh one.
+    const second = await plugin({ dir: first.dir });
+    const id = (await second.rpc(read, { scope: "" })).rows[0].id;
+    const { url } = await second.rpc(change, { action: "login", scope: "", name: "docs", id });
+    await allow(url);
+    await expect
+      .poll(() => second.sent.map((m) => m.id + ": " + m.text.split(".")[0]))
+      .toEqual(["agent-1234567: MCP Proxy: the user signed in to Docs"]);
+  });
+
+  it("sends nothing to an archived or unknown agent; the card still shows the state", async () => {
+    for (const deps of [{ archived: ["agent-site"] }, { gone: ["agent-site"] }]) {
+      const p = await setup(deps);
+      const { trust } = await added(p, await oauthMcp());
+      await trustIt(p, trust);
+      await expect.poll(() => signInCards(p).length).toBe(1);
+      await allow(signInCards(p)[0].item.data.url);
+      await expect.poll(async () => (await p.rpc(read, { scope: "workspace:ws-a" })).rows[0].status).toBe("Connected");
+      await new Promise((r) => setTimeout(r, 300));
+      expect(p.sent).toEqual([]);
+    }
+  });
+
+  it("keeps the trust when only scopes change, and asks again for anything else", async () => {
+    const p = await setup();
+    const target = await oauthMcp();
+    const { site, tools, trust } = await added(p, target, { oauthClient: { id: "app", scopes: ["a:read"] } });
+    await trustIt(p, trust);
+    const trusted = async () => (await p.rpc(read, { scope: "workspace:ws-a" })).rows[0].trusted;
+    expect(await trusted()).toBe(true);
+    const save = (server: object) =>
+      site.call(tools, "mcp_proxy_save", {
+        server: { name: "cloud", displayName: "Cloud", transport: "http", target, auth: "oauth", ...server },
+        scope: "workspace",
+      });
+    const widened = await save({ oauthClient: { id: "app", scopes: ["a:read", "a:write"] } });
+    expect(await trusted()).toBe(true);
+    expect(widened.text).toContain("Only its scopes changed, so it stays trusted");
+    await save({ scopes: ["b:read"], oauthClient: { id: "app", scopes: ["a:read", "a:write"] } });
+    expect(await trusted()).toBe(true);
+    for (const change of [
+      { oauthClient: { id: "app", scopes: ["a:read"], authorizeParams: { team: "T1" } } },
+      { oauthClient: { id: "other-app", scopes: ["a:read"] } },
+      { target: target + "/other", oauthClient: { id: "app", scopes: ["a:read"] } },
+    ]) {
+      const p2 = await setup();
+      const first = await added(p2, target, { oauthClient: { id: "app", scopes: ["a:read"] } });
+      await trustIt(p2, first.trust);
+      await first.site.call(first.tools, "mcp_proxy_save", {
+        server: { name: "cloud", displayName: "Cloud", transport: "http", target, auth: "oauth", ...change },
+        scope: "workspace",
+      });
+      expect((await p2.rpc(read, { scope: "workspace:ws-a" })).rows[0].trusted).toBe(false);
+    }
+  });
+
+  it("never puts a link, code, state or token in a message or the activity log", async () => {
+    const p = await setup();
+    const { trust } = await added(p, await oauthMcp({ token: "secret-token-value" }));
+    await trustIt(p, trust);
+    await expect.poll(() => signInCards(p).length).toBe(1);
+    const url = new URL(signInCards(p)[0].item.data.url);
+    await allow(url.href);
+    await expect.poll(() => p.sent.length).toBe(1);
+    const said = JSON.stringify(p.sent) + JSON.stringify((await p.rpc(read, { scope: "workspace:ws-a" })).activity);
+    const nextStepFile = readFileSync(join(p.dir, "plugin-data/lerenn/paseo-mcp-proxy/next-step.json"), "utf8");
+    for (const text of [said, nextStepFile]) {
+      for (const secret of ["secret-token-value", "code=ok", url.searchParams.get("state")!, url.origin, "http"])
+        expect(text).not.toContain(secret);
+    }
+  });
 });

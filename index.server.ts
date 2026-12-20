@@ -24,6 +24,7 @@ import { ProxyRuntime } from "./server/proxy";
 import { agentTools, loopback, type Capabilities } from "./server/tools";
 import { Endpoint } from "./server/endpoint";
 import { SignInAttention } from "./server/attention";
+import { NextStep, askKey, keepsTrust } from "./server/next-step";
 import { invokePlugin } from "./server/daemon";
 import { pluginCaller, type CallPlugin } from "./server/call-plugin/index";
 import type { AttentionReporterOptions } from "./server/call-plugin/attention";
@@ -38,6 +39,10 @@ export default function contribute(
   const rt = new ProxyRuntime(store);
   const endpoint = new Endpoint(rt, join(home, "plugin-data/lerenn/paseo-mcp-proxy/endpoint.key"));
   const signIns = new SignInAttention(rt, deps.call ?? pluginCaller(invokePlugin(home)), deps.setTimer);
+  // Who asked for each trust and sign-in. Kept on disk so a restart mid-sign-in still reaches the agent.
+  const nextStep = new NextStep(join(home, "plugin-data/lerenn/paseo-mcp-proxy/next-step.json"));
+  const search = () => rt.toolMode() === "search";
+  rt.onSignIn = (c, event) => nextStep.signIn(askKey(c.scope, c.d.name), event, search());
   let last = 0;
   let unnamedKeys: Record<string, string> = {};
   let projectNames: Record<string, string> = {};
@@ -83,10 +88,13 @@ export default function contribute(
     rt.reconcile("", true);
     void signIns.sync();
     endpoint.sync();
+    for (const c of rt.connections.values())
+      nextStep.settled(askKey(c.scope, c.d.name), c.status, c.tools.length, search());
   };
   tick();
   const timer = setInterval(tick, 3000);
   server.addHook("workspace.create.after", async (_event, { paseo }) => {
+    nextStep.use(paseo);
     last = 0;
     await discover(paseo);
   });
@@ -114,6 +122,7 @@ export default function contribute(
     cards.get(agentId)!.set(item.kind + "\n" + item.key, item);
   }
   server.addHook("agent.turn.after", async ({ agent }, { paseo }) => {
+    nextStep.use(paseo);
     const pending = cards.get(agent.id);
     cards.delete(agent.id);
     for (const { kind, version, data } of pending?.values() ?? [])
@@ -123,13 +132,14 @@ export default function contribute(
         .catch(() => {});
   });
   server.addHook("agent.open.before", async ({ request }, { paseo }) => {
+    nextStep.use(paseo);
     // Older hosts omit capabilities and always deliver attached tools.
     const capabilities = (request as { capabilities?: Capabilities }).capabilities;
     if (request.purpose === "history" || request.background || capabilities?.tools === false) return;
     const scope = await scopeOf(request, paseo);
     if (scope === undefined) return;
     const taken = new Set([...request.tools.map((t) => t.name), ...(capabilities?.disabledTools ?? [])]);
-    const managed = agentsManage() ? agentTools({ rt, store, apply, scopeOf, card, signIns }, taken) : [];
+    const managed = agentsManage() ? agentTools({ rt, store, apply, scopeOf, card, signIns, nextStep }, taken) : [];
     const { tools, instructions } = await rt.session(scope, taken);
     return {
       ...request,
@@ -138,10 +148,12 @@ export default function contribute(
     };
   });
   server.handle(attention, async (_input, { paseo }) => {
+    nextStep.use(paseo);
     await discover(paseo);
     return { count: rt.attentionCount() };
   });
   server.handle(read, async ({ scope, overview }, { paseo }) => {
+    nextStep.use(paseo);
     await discover(paseo);
     if (scopeKind(scope) === "workspace" && !(await workspace(paseo, scope))) throw Error("Unknown workspace");
     if (scopeKind(scope) === "project" && !rt.projects.has(scope)) throw Error("Unknown project");
@@ -270,12 +282,17 @@ export default function contribute(
           store.setClientSecret(scope, d, clientSecret, binding);
         if (key && d.auth === "key" && !d.keyEnv) store.setApiKey(scope, d, key, binding);
         if (scope && !by.agent) store.trust(approval, scope);
+        else if (scope && prev && keepsTrust(prev, d) && store.trusted(store.approval(scope, prev, env)))
+          store.trust(approval, scope);
         const w = rt.workspaces.get(scope);
         if (w && scopeKind(scope) === "workspace") store.setWorkspace(scope, w);
         if (id) rt.remove(id);
       } else if (id && prev) {
         if (action === "disable" || action === "enable") store.setDisabled(scope, prev, action === "disable");
-        if (action === "trust" && scope) store.trust(store.approval(scope, prev), scope);
+        if (action === "trust" && scope) {
+          store.trust(store.approval(scope, prev), scope);
+          if (!by.agent) void afterTrust(scope, name);
+        }
         if (action === "remove") {
           config.servers = config.servers.filter((s) => s.name !== name);
           store.write(scope, config);
@@ -305,9 +322,80 @@ export default function contribute(
     rt.reconcile(scope);
     return {};
   }
-  server.handle(change, (input) => apply(input));
+  server.handle(change, (input, { paseo }) => {
+    nextStep.use(paseo);
+    return apply(input);
+  });
+  // The user trusted an MCP an agent added: start its sign-in, with its card in that agent's chat, or tell the
+  // agent it is ready. Only the first trust after the agent's request does anything.
+  async function afterTrust(scope: string, name: string) {
+    const key = askKey(scope, name);
+    const ask = nextStep.trusted(key);
+    if (!ask) return;
+    rt.reconcile(scope);
+    const row = rt.reconcile(scope).rows.find((r) => r.scope === scope && r.server.name === name);
+    const c = row && rt.connections.get(row.id);
+    if (!row || !c) return nextStep.forget(key);
+    let timer: NodeJS.Timeout | number | undefined;
+    await Promise.race([c.refresh(), new Promise((resolve) => (timer = setTimeout(resolve, 5000)))]);
+    clearTimeout(timer);
+    const title = ask.title;
+    if (c.status === "Sign in required" && (c.d.auth === "oauth" || c.d.auth === "auto")) {
+      let url: string;
+      try {
+        url = await c.signIn();
+      } catch (error) {
+        const reason = error instanceof Error ? error.message.replace(/\.$/, "") : "it did not start";
+        nextStep.forget(key);
+        return nextStep.tell(
+          ask.agentId,
+          "MCP Proxy: the user trusted " + title + ", but its sign-in could not start: " + reason + ".",
+        );
+      }
+      rt.log(scope, name, "Sign-in started after trust");
+      const item = { ...signInCard, key: scope + "\n" + name, data: { scope, name, title, url } };
+      // A card appended mid-turn folds into the tool calls, so a busy agent gets it when its turn ends.
+      let busy = false;
+      try {
+        const found = await nextStep.api()?.agents.ref(ask.agentId).refresh();
+        busy = found?.agent.status === "running";
+      } catch {}
+      if (busy || !nextStep.api()) card(ask.agentId, item);
+      else
+        await nextStep
+          .api()!
+          .agents.ref(ask.agentId)
+          .timeline.append({
+            type: "plugin",
+            id: randomUUID(),
+            kind: item.kind,
+            version: item.version,
+            data: item.data,
+          })
+          .catch(() => card(ask.agentId, item));
+      void signIns.asked({ id: row.id, agentId: ask.agentId, title, paste: loopback(url) });
+      return;
+    }
+    nextStep.forget(key);
+    nextStep.tell(
+      ask.agentId,
+      "MCP Proxy: the user trusted " +
+        title +
+        ". " +
+        (c.status === "Connected"
+          ? "It is connected with " +
+            c.tools.length +
+            (c.tools.length === 1 ? " tool" : " tools") +
+            (search()
+              ? ", which you can reach now through mcp_search and mcp_call"
+              : "; agents opened from now on get them") +
+            ". Continue the task that needed it."
+          : "Its status is " + c.status + "."),
+    );
+  }
   // The attention row's button: a fresh link per press, or finish from the pasted callback address.
-  server.handle(signInLink, async ({ id, callback }) => {
+  server.handle(signInLink, async ({ id, callback }, { paseo }) => {
+    nextStep.use(paseo);
     const c = rt.connections.get(id);
     if (!c) throw Error("This MCP changed or was removed. Ask an agent to start the sign-in again.");
     const name = c.d.name;
@@ -322,7 +410,8 @@ export default function contribute(
     await signIns.relinked(id, loopback(url));
     return { url };
   });
-  server.handle(cancelSignIn, async ({ id }) => {
+  server.handle(cancelSignIn, async ({ id }, { paseo }) => {
+    nextStep.use(paseo);
     const c = rt.connections.get(id);
     const cancelled = !!c?.cancelSignIn();
     if (c && cancelled) rt.log(c.scope, c.d.name, "Sign-in cancelled");

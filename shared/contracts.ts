@@ -25,6 +25,7 @@ export function loopbackBinding(redirectUri: string) {
 }
 const variable = z.string().regex(/^[A-Za-z_][A-Za-z0-9_]*$/, "Enter an environment variable name, such as MCP_TOKEN.");
 export const reference = /\$\{([A-Za-z_][A-Za-z0-9_]*)\}/g;
+const scope = z.string().regex(/^[\x21\x23-\x5b\x5d-\x7e]+$/, "Enter each scope without spaces or quotes.");
 export const definition = z
   .strictObject({
     name,
@@ -35,6 +36,9 @@ export const definition = z
     args: z.array(z.string()).default([]),
     auth: z.enum(["auto", "none", "key", "oauth"]).default("none"),
     keyEnv: variable.optional(),
+    // OAuth scopes to ask for at sign-in, with a dynamically registered client or a manual one. Without them the
+    // provider picks, often read-only.
+    scopes: z.array(scope).optional(),
     env: z.record(variable, z.string()).optional(),
     oauthClient: z
       .strictObject({
@@ -46,9 +50,7 @@ export const definition = z
           .string()
           .refine((s) => validUrl(s) && !s.includes("#"), "Enter an HTTP(S) redirect URI without credentials.")
           .optional(),
-        scopes: z
-          .array(z.string().regex(/^[\x21\x23-\x5b\x5d-\x7e]+$/, "Enter each scope without spaces or quotes."))
-          .optional(),
+        scopes: z.array(scope).optional(),
         // Extra authorization query parameters, such as a workspace hint or a provider's own scope parameter.
         authorizeParams: z
           .record(
@@ -74,8 +76,8 @@ export const definition = z
     if (d.keyEnv && d.auth !== "key")
       c.addIssue({ code: "custom", message: "API key variables require API key authentication." });
     if (d.env && d.transport !== "stdio") c.addIssue({ code: "custom", message: "Child environment requires stdio." });
-    if (d.oauthClient && d.oauthClient.port === undefined && !d.oauthClient.redirectUri)
-      c.addIssue({ code: "custom", message: "Enter a callback port or a redirect URI." });
+    if (d.scopes?.length && d.auth !== "oauth" && d.auth !== "auto")
+      c.addIssue({ code: "custom", message: "Scopes require Browser OAuth." });
     if (d.oauthClient && d.auth !== "oauth")
       c.addIssue({ code: "custom", message: "Manual clients require Browser OAuth." });
     if (

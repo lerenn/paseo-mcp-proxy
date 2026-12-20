@@ -7,6 +7,9 @@ import type { Secret } from "./store";
 import { callbackCode } from "./callback";
 
 export class SignInRequired extends Error {}
+// The person pressed Deny (or the provider refused) on the consent page: the sign-in is over, not waiting.
+export class SignInDeclined extends Error {}
+const declinedPage = "Sign-in declined. Return to Paseo.";
 // One listener for every sign-in that uses the configured callback, routed by state. Open only while one is pending.
 // A manual client may register a redirect URI under the callback's path; that sub-path answers only while its
 // sign-in is pending.
@@ -51,7 +54,8 @@ export class Callbacks {
           url.search = request.search;
           const ok = await pending.finish(url.href);
           res.end(ok ? "Connected. Return to Paseo." : "Sign-in failed. Retry in Paseo.");
-        } catch {
+        } catch (error) {
+          if (error instanceof SignInDeclined) return void res.end(declinedPage);
           res.writeHead(400).end("Invalid callback");
         }
       });
@@ -79,6 +83,7 @@ export class Callbacks {
 }
 export class Login implements OAuthClientProvider {
   private complete?: (code: string) => Promise<boolean>;
+  private decline?: (reason: string) => void;
   private verifier = "";
   private nonce = randomUUID();
   private url?: string;
@@ -91,6 +96,8 @@ export class Login implements OAuthClientProvider {
     private manual?: Definition["oauthClient"],
     private environmentSecret?: string,
     private callbacks?: Callbacks,
+    // Scopes to ask for, for a dynamically registered client as much as a manual one.
+    private scopes?: string[],
   ) {}
   get redirectUrl() {
     if (this.manual) return this.manual.redirectUri ?? this.external?.url ?? callbackUrl(this.manual.port ?? 0);
@@ -103,11 +110,12 @@ export class Login implements OAuthClientProvider {
       grant_types: ["authorization_code", "refresh_token"],
       response_types: ["code"],
       token_endpoint_auth_method: "none",
-      ...(this.manual?.scopes?.length ? { scope: this.scope } : {}),
+      ...(this.scope ? { scope: this.scope } : {}),
     };
   }
   private get scope() {
-    return this.manual?.scopes?.length ? this.manual.scopes.join(" ") : undefined;
+    const scopes = this.scopes?.length ? this.scopes : this.manual?.scopes;
+    return scopes?.length ? scopes.join(" ") : undefined;
   }
   state() {
     return this.nonce;
@@ -160,12 +168,27 @@ export class Login implements OAuthClientProvider {
     this.release?.();
     this.release = undefined;
     this.complete = undefined;
+    this.decline = undefined;
   }
   async finish(value: string) {
     if (!this.complete || !this.release) throw Error("This sign-in expired or was cancelled. Start a new sign-in.");
-    return this.complete(callbackCode(value, this.redirectUrl, this.nonce));
+    let code: string;
+    try {
+      code = callbackCode(value, this.redirectUrl, this.nonce);
+    } catch (error) {
+      // A refusal for this sign-in ends it now, instead of leaving it waiting until the link expires.
+      const message = error instanceof Error ? error.message : "";
+      if (message.startsWith("The provider declined") && stateOf(value) === this.nonce) {
+        const decline = this.decline;
+        this.close();
+        decline?.(message.replace(/^The provider /, "the provider ").replace(/\.$/, ""));
+        throw new SignInDeclined(message);
+      }
+      throw error;
+    }
+    return this.complete(code);
   }
-  async begin(serverUrl: string, done: (success: boolean, expired?: boolean) => void) {
+  async begin(serverUrl: string, done: (success: boolean, expired?: boolean, reason?: string) => void) {
     this.close();
     this.nonce = randomUUID();
     this.url = undefined;
@@ -178,10 +201,16 @@ export class Login implements OAuthClientProvider {
       done(ok);
       return ok;
     };
+    this.decline = (reason) => done(false, false, reason);
     // A manual client's exact redirect URI uses the shared callback only when it is that address or under it.
     const shared = this.callbacks?.config();
     const redirect = this.manual?.redirectUri;
     this.external = shared && (!redirect || Callbacks.covers(shared, redirect)) ? shared : undefined;
+    // Without the shared callback, a manual client needs the redirect its app registered.
+    if (this.manual && !this.external && !redirect && this.manual.port === undefined)
+      throw Error(
+        "This manual client needs a callback port or redirect URI. Edit the MCP and enter the one its app registered",
+      );
     // Registration is the only JSON POST that auth() makes, so its status tells a refusal from other failures.
     let refused: string | undefined;
     const fetchFn: typeof fetch = async (input, init) => {
@@ -200,7 +229,8 @@ export class Login implements OAuthClientProvider {
           try {
             const ok = await this.finish(new URL(req.url ?? "/", this.redirectUrl).href);
             res.end(ok ? "Connected. Return to Paseo." : "Sign-in failed. Retry in Paseo.");
-          } catch {
+          } catch (error) {
+            if (error instanceof SignInDeclined) return void res.end(declinedPage);
             res.writeHead(400).end("Invalid callback");
           }
         });
@@ -241,5 +271,14 @@ export class Login implements OAuthClientProvider {
         );
       throw Error("OAuth discovery or client registration failed");
     }
+  }
+}
+
+// The state of a pasted or received callback address, when it has one.
+function stateOf(value: string) {
+  try {
+    return new URL(value.trim().replace(/^["'`<]+|["'`>]+$/g, "")).searchParams.get("state") ?? undefined;
+  } catch {
+    return undefined;
   }
 }
