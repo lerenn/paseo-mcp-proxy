@@ -526,6 +526,30 @@ it("appends only the project guidance to the open hook and preserves other promp
   expect(result.appendSystemPrompt).toEqual(["Existing prompt", expect.stringContaining("Dev infrastructure only.")]);
   expect(result.appendSystemPrompt[1]).toContain("annie_dev_");
   expect(result.appendSystemPrompt[1]).toContain(result.tools[0].name);
+  const open = (extra: object) => hooks.get("agent.open.before")!({ request: { ...request, ...extra } }, ctx);
+  expect(await open({ background: true })).toBeUndefined();
+  expect(await open({ capabilities: { tools: false } })).toBeUndefined();
+  const [first, second] = result.tools;
+  const filtered = await open({
+    capabilities: { disabledTools: [first.name] },
+  });
+  expect(filtered.tools.map((t: { name: string }) => t.name)).toEqual([second.name]);
+  expect(filtered.appendSystemPrompt[1]).toContain(second.name);
+  const none = await open({
+    capabilities: { disabledTools: [first.name, second.name] },
+  });
+  expect(none.tools).toEqual([]);
+  expect(none.appendSystemPrompt).toEqual(request.appendSystemPrompt);
+
+  store.write("", { servers: [], disabled: [], toolMode: "search" });
+  const search = await open({ capabilities: { disabledTools: [first.name] } });
+  const [find, call] = search.tools;
+  expect(JSON.parse((await find.execute({ query: "" })).text)).toEqual([
+    expect.objectContaining({ name: second.name }),
+  ]);
+  expect(await call.execute({ name: first.name, arguments: {} }, ctx)).toMatchObject({ isError: true });
+  const limited = await open({ capabilities: { disabledTools: ["mcp_call"] } });
+  expect(limited.tools).toEqual([expect.objectContaining({ name: "mcp_search" })]);
 });
 
 it("isolates dotenv sources, rotates keys and never exposes resolved credentials", async () => {

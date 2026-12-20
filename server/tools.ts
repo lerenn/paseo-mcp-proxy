@@ -74,9 +74,8 @@ function next(r?: Row) {
   return "";
 }
 
-export function agentTools(runtime: Runtime, taken: Set<string>, capabilities?: Capabilities) {
+export function agentTools(runtime: Runtime, taken: Set<string>) {
   const { rt, store, apply, scopeOf, card } = runtime;
-  if (capabilities?.tools === false) return [];
   // An open session retains its tools after the owner revokes access.
   function authorized() {
     try {
@@ -277,7 +276,7 @@ export function agentTools(runtime: Runtime, taken: Set<string>, capabilities?: 
     }),
   ];
   return tools.filter((t) => {
-    if (taken.has(t.name) || capabilities?.disabledTools?.includes(t.name)) return false;
+    if (taken.has(t.name)) return false;
     taken.add(t.name);
     return true;
   });
