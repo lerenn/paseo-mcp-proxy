@@ -733,6 +733,8 @@ describe("workspace, project and group MCPs", () => {
     expect(data.workspaces).toEqual({ "workspace:ws-b": { name: "Notes", project: home, group: "personal" } });
     await expect(p.rpc(read, { scope: "workspace:gone" })).rejects.toThrow("Unknown workspace");
   });
+});
+
 it("blocks existing sessions from listing or adding commands after opt-out", async () => {
   const { store, open, call } = await plugin();
   store.write("", { servers: [], disabled: [], agentTools: true });
