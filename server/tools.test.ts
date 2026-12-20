@@ -868,6 +868,24 @@ describe("the proxy takes the next step and tells the agent that asked", () => {
     expect((await row()).status).toBe("Sign in required");
   });
 
+  it("doesn't tell an agent what it just did itself with a pasted address", async () => {
+    const p = await setup();
+    const target = await oauthMcp();
+    const tools = await p.open();
+    await p.call(tools, "mcp_proxy_save", { server: { name: "docs", transport: "http", target, auth: "oauth" } });
+    await p.call(tools, "mcp_proxy_sign_in", { name: "docs" });
+    await p.turnEnd();
+    const url = new URL((p.cards as Card[]).at(-1)!.item.data.url);
+    // A wrong paste fails in the tool's answer and leaves the sign-in waiting, still owed a message.
+    const wrong = await p.call(tools, "mcp_proxy_finish_sign_in", { name: "docs", callback: "http://127.0.0.1:1/x" });
+    expect(wrong.isError).toBe(true);
+    const pasted = url.searchParams.get("redirect_uri") + "?code=ok&state=" + url.searchParams.get("state");
+    const done = await p.call(tools, "mcp_proxy_finish_sign_in", { name: "docs", callback: pasted });
+    expect(done.text).toContain("Signed in to docs");
+    await new Promise((r) => setTimeout(r, 500));
+    expect(p.sent).toEqual([]);
+  });
+
   it("still reaches the agent after a restart in the middle of its sign-in", async () => {
     const first = await setup();
     const target = await oauthMcp();

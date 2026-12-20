@@ -12,6 +12,8 @@ type Ask = {
   stage: "trust" | "signIn";
   // The end of the current sign-in the agent was told about. One message per sign-in.
   told?: SignInEvent["kind"];
+  // The agent is finishing this sign-in itself (a pasted address), so it already hears how it ends.
+  quiet?: boolean;
   at: number;
 };
 type State = { asks: Record<string, Ask>; outbox: Array<{ agentId: string; text: string }> };
@@ -100,15 +102,23 @@ export class NextStep {
     if (ask?.stage !== "signIn") return;
     if (event.kind === "started") {
       ask.told = undefined;
+      ask.quiet = undefined;
       ask.at = this.now();
       return this.save();
     }
     if (ask.told) return;
     ask.told = event.kind;
-    if (event.kind !== "expired")
+    if (event.kind !== "expired" && !ask.quiet)
       this.state.outbox.push({ agentId: ask.agentId, text: message(ask.title, event, search) });
     this.save();
     void this.flush();
+  }
+  // The asking agent finishes the sign-in with a pasted address: its tool answer says how it went.
+  finishing(key: string, agentId: string, on: boolean) {
+    const ask = this.state.asks[key];
+    if (ask?.stage !== "signIn" || ask.agentId !== agentId) return;
+    ask.quiet = on || undefined;
+    this.save();
   }
   // After a restart: a sign-in that finished while the proxy was down still reaches the agent.
   settled(key: string, status: string, tools: number, search = true) {

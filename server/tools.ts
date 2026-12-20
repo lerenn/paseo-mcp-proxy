@@ -410,7 +410,14 @@ export function agentTools(runtime: Runtime, taken: Set<string>) {
       execute: ({ name, callback, scope: kind }, { agent, paseo }) =>
         run(agent, paseo, "Sign-in", async (scope) => {
           const row = find(rt, scope, name, kind);
-          await apply({ action: "finishLogin", scope: row.scope, name, id: row.id, callback }, { agent: true });
+          const key = askKey(row.scope, name);
+          nextStep?.finishing(key, agent.id, true);
+          try {
+            await apply({ action: "finishLogin", scope: row.scope, name, id: row.id, callback }, { agent: true });
+          } catch (error) {
+            nextStep?.finishing(key, agent.id, false);
+            throw error;
+          }
           const after = await settle(rt, scope, name, scopeKind(row.scope));
           return {
             scope: row.scope,
