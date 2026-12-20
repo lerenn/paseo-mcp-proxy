@@ -1,9 +1,11 @@
 import { setTimeout, clearTimeout } from "node:timers";
 import type { AgentToolDefinition } from "@getpaseo/plugin/server";
 import { z } from "zod";
+import type { CallToolResult } from "@modelcontextprotocol/sdk/types.js";
 import { toolPrefix, toolName, type Row } from "../shared/contracts";
 import { EnvironmentError } from "./environment";
 import { Connection } from "./connection";
+import { Callbacks } from "./oauth";
 import { digest, Store } from "./store";
 
 const searchLimit = 10;
@@ -12,6 +14,13 @@ export class ProxyRuntime {
   projects = new Set<string>();
   activity: string[] = [];
   connections = new Map<string, Connection>();
+  callbacks = new Callbacks(() => {
+    try {
+      return this.store.load("").oauthCallback;
+    } catch {}
+  });
+  // The upstream result behind each agent tool result, for clients that speak MCP themselves.
+  upstream = new WeakMap<object, CallToolResult>();
   constructor(readonly store: Store) {
     this.projects = store.trustedProjects();
   }
@@ -64,6 +73,7 @@ export class ProxyRuntime {
                   fingerprint,
                   resolved.key ?? this.store.apiKey(root, server, resolved.server),
                   resolved.clientSecret ?? this.store.clientSecret(root, server, resolved.server),
+                  this.callbacks,
                 );
                 this.connections.set(id, connection);
               }
@@ -135,20 +145,23 @@ export class ProxyRuntime {
     }
     return rows;
   }
-  async invoke(scope: string, c: Connection, tool: string, args: unknown, signal: AbortSignal) {
+  // `via` names a non-agent client in the activity log.
+  async invoke(scope: string, c: Connection, tool: string, args: unknown, signal: AbortSignal, via = "") {
     try {
       const response = await c.client!.callTool({ name: tool, arguments: args as Record<string, unknown> }, undefined, {
         signal,
       });
-      this.log(scope, c.d.name, tool + (response.isError ? " failed" : " succeeded"));
-      return {
+      this.log(scope, c.d.name, tool + (response.isError ? " failed" : " succeeded") + (via && " via " + via));
+      const result = {
         text: JSON.stringify(response.content),
         structuredContent: response.structuredContent,
         isError: !!response.isError,
       };
+      if (Array.isArray(response.content)) this.upstream.set(result, response as CallToolResult);
+      return result;
     } catch (error) {
       c.checkAuthentication(error);
-      this.log(scope, c.d.name, tool + " failed");
+      this.log(scope, c.d.name, tool + " failed" + (via && " via " + via));
       return { isError: true, text: "MCP call failed or cancelled." };
     }
   }
@@ -171,7 +184,7 @@ export class ProxyRuntime {
       return "all";
     }
   }
-  search(scope: string, taken: Set<string>) {
+  search(scope: string, taken: Set<string>, via = "") {
     const guidance = this.effective(scope).flatMap((r) =>
       r.trusted && !r.disabled && r.server.instructions ? ["MCP " + r.server.name + ": " + r.server.instructions] : [],
     );
@@ -191,6 +204,7 @@ export class ProxyRuntime {
           const terms = (input as { query: string }).query.toLowerCase().split(/\W+/).filter(Boolean);
           await this.ready(scope);
           const matches = this.available(scope)
+            .filter((m) => !taken.has(m.name))
             .map((m) => {
               const text = [m.name, m.mcp, m.tool.description ?? ""].join(" ").toLowerCase();
               return { m, score: terms.filter((t) => text.includes(t)).length };
@@ -214,16 +228,16 @@ export class ProxyRuntime {
         execute: async (input, { signal }) => {
           const { name, arguments: args } = input as { name: string; arguments: Record<string, unknown> };
           await this.ready(scope);
-          const m = this.available(scope).find((m) => m.name === name);
+          const m = this.available(scope).find((m) => m.name === name && !taken.has(name));
           if (!m) return { isError: true, text: "MCP tool unavailable. Search again." };
-          return this.invoke(scope, m.c, m.tool.name, args, signal);
+          return this.invoke(scope, m.c, m.tool.name, args, signal, via);
         },
       },
     ];
     return { tools: tools.filter((t) => !taken.has(t.name)), instructions: [] };
   }
-  async session(scope: string, taken: Set<string>) {
-    if (this.toolMode() === "search") return this.search(scope, taken);
+  async session(scope: string, taken: Set<string>, via = "", mode = this.toolMode()) {
+    if (mode === "search") return this.search(scope, taken, via);
     const result: AgentToolDefinition[] = [];
     const instructions: string[] = [];
     const rows = await this.ready(scope);
@@ -265,7 +279,7 @@ export class ProxyRuntime {
               !c.tools.some((t) => t.name === tool.name)
             )
               return { isError: true, text: "MCP tool unavailable. Refresh the session." };
-            return this.invoke(scope, c, tool.name, args, signal);
+            return this.invoke(scope, c, tool.name, args, signal, via);
           },
         });
       }

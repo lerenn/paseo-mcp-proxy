@@ -74,9 +74,8 @@ function next(r?: Row) {
   return "";
 }
 
-export function agentTools(runtime: Runtime, taken: Set<string>, capabilities?: Capabilities) {
+export function agentTools(runtime: Runtime, taken: Set<string>) {
   const { rt, store, apply, scopeOf, card } = runtime;
-  if (capabilities?.tools === false) return [];
   // An open session retains its tools after the owner revokes access.
   function authorized() {
     try {
@@ -203,7 +202,7 @@ export function agentTools(runtime: Runtime, taken: Set<string>, capabilities?: 
       description:
         "Start the browser sign-in of an MCP and return the link. When this turn ends, the user gets a card in " +
         "this chat with a button that opens the sign-in page. The card turns to connected when sign-in completes. The link " +
-        "expires in five minutes.",
+        "expires in ten minutes.",
       input: z.object({ name: mcp }),
       execute: ({ name }, { agent, paseo }) =>
         run(agent, paseo, "Sign-in", async (scope) => {
@@ -239,7 +238,7 @@ export function agentTools(runtime: Runtime, taken: Set<string>, capabilities?: 
       title: "Finish an MCP sign-in",
       description:
         "Finish a sign-in with the full callback address the browser opened after consent, when the browser " +
-        "could not reach the daemon. Use it within five minutes of mcp_proxy_sign_in.",
+        "could not reach the daemon. Use it within ten minutes of mcp_proxy_sign_in.",
       input: z.object({
         name: mcp,
         callback: z.string().describe("Full callback URL from the browser address bar"),
@@ -265,7 +264,7 @@ export function agentTools(runtime: Runtime, taken: Set<string>, capabilities?: 
     }),
   ];
   return tools.filter((t) => {
-    if (taken.has(t.name) || capabilities?.disabledTools?.includes(t.name)) return false;
+    if (taken.has(t.name)) return false;
     taken.add(t.name);
     return true;
   });
