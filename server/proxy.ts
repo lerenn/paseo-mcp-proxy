@@ -146,6 +146,8 @@ export class ProxyRuntime {
             tools: connection?.tools.map((t) => t.name) ?? [],
             signIn: connection?.signInUrl,
             ...(connection?.signInCancelled ? { signInCancelled: true } : {}),
+            ...(connection?.signInFailure ? { signInFailure: connection.signInFailure } : {}),
+            ...(connection?.signedIn ? { signedIn: true } : {}),
           });
         }
       } catch {

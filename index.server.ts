@@ -347,51 +347,55 @@ export default function contribute(
       } catch (error) {
         const reason = error instanceof Error ? error.message.replace(/\.$/, "") : "it did not start";
         nextStep.forget(key);
-        return nextStep.tell(
-          ask.agentId,
-          "MCP Proxy: the user trusted " + title + ", but its sign-in could not start: " + reason + ".",
-        );
+        for (const agentId of ask.agents)
+          nextStep.tell(
+            agentId,
+            "MCP Proxy: the user trusted " + title + ", but its sign-in could not start: " + reason + ".",
+          );
+        return;
       }
       rt.log(scope, name, "Sign-in started after trust");
       const item = { ...signInCard, key: scope + "\n" + name, data: { scope, name, title, url } };
-      // A card appended mid-turn folds into the tool calls, so a busy agent gets it when its turn ends.
-      let busy = false;
-      try {
-        const found = await nextStep.api()?.agents.ref(ask.agentId).refresh();
-        busy = found?.agent.status === "running";
-      } catch {}
-      if (busy || !nextStep.api()) card(ask.agentId, item);
-      else
-        await nextStep
-          .api()!
-          .agents.ref(ask.agentId)
-          .timeline.append({
-            type: "plugin",
-            id: randomUUID(),
-            kind: item.kind,
-            version: item.version,
-            data: item.data,
-          })
-          .catch(() => card(ask.agentId, item));
-      void signIns.asked({ id: row.id, agentId: ask.agentId, title, paste: loopback(url) });
+      // Every agent that asked gets the card in its chat. One appended mid-turn folds into the tool calls, so a busy
+      // agent gets it when its turn ends.
+      for (const agentId of ask.agents) {
+        let busy = false;
+        try {
+          const found = await nextStep.api()?.agents.ref(agentId).refresh();
+          busy = found?.agent.status === "running";
+        } catch {}
+        if (busy || !nextStep.api()) card(agentId, item);
+        else
+          await nextStep
+            .api()!
+            .agents.ref(agentId)
+            .timeline.append({
+              type: "plugin",
+              id: randomUUID(),
+              kind: item.kind,
+              version: item.version,
+              data: item.data,
+            })
+            .catch(() => card(agentId, item));
+      }
+      void signIns.asked({ id: row.id, agentId: ask.agents.at(-1)!, title, paste: loopback(url) });
       return;
     }
     nextStep.forget(key);
-    nextStep.tell(
-      ask.agentId,
+    const text =
       "MCP Proxy: the user trusted " +
-        title +
-        ". " +
-        (c.status === "Connected"
-          ? "It is connected with " +
-            c.tools.length +
-            (c.tools.length === 1 ? " tool" : " tools") +
-            (search()
-              ? ", which you can reach now through mcp_search and mcp_call"
-              : "; agents opened from now on get them") +
-            ". Continue the task that needed it."
-          : "Its status is " + c.status + "."),
-    );
+      title +
+      ". " +
+      (c.status === "Connected"
+        ? "It is connected with " +
+          c.tools.length +
+          (c.tools.length === 1 ? " tool" : " tools") +
+          (search()
+            ? ", which you can reach now through mcp_search and mcp_call"
+            : "; agents opened from now on get them") +
+          ". Continue the task that needed it."
+        : "Its status is " + c.status + ".");
+    for (const agentId of ask.agents) nextStep.tell(agentId, text);
   }
   // The attention row's button: a fresh link per press, or finish from the pasted callback address.
   server.handle(signInLink, async ({ id, callback }, { paseo }) => {

@@ -16,6 +16,15 @@ const ownedParam = (key: string) =>
   ["client_id", "redirect_uri", "state", "response_type", "scope", "resource"].includes(key) ||
   key.startsWith("code_challenge");
 export const callbackUrl = (port: number) => "http://localhost:" + port + "/callback";
+// Only a loopback callback can be out of the browser's reach, so only then does the user paste it.
+export function loopback(signInUrl: string) {
+  try {
+    const host = new URL(new URL(signInUrl).searchParams.get("redirect_uri") ?? "").hostname;
+    return ["127.0.0.1", "localhost", "[::1]"].includes(host);
+  } catch {
+    return false;
+  }
+}
 // Where a callback listener for this redirect URI must bind, or undefined when it can't serve it.
 export function loopbackBinding(redirectUri: string) {
   const u = new URL(redirectUri);
@@ -169,6 +178,10 @@ const row = z.object({
   tools: z.array(z.string()),
   signIn: z.string().optional(),
   signInCancelled: z.boolean().optional(),
+  // Why the last sign-in failed, in plain words (never a link, code or token).
+  signInFailure: z.string().optional(),
+  // It holds sign-in tokens, so its sign-in card tells how it went and the trust card stays short.
+  signedIn: z.boolean().optional(),
 });
 export type Row = z.infer<typeof row>;
 export const attention = defineRpc({

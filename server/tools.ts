@@ -4,6 +4,7 @@ import type { RpcInput } from "@getpaseo/plugin";
 import { defineAgentTool, type AgentToolContext, type AgentToolDefinition } from "@getpaseo/plugin/server";
 import { z } from "zod";
 import {
+  loopback,
   definition,
   groupCard,
   groupName,
@@ -77,15 +78,7 @@ async function settle(rt: ProxyRuntime, scope: string, name: string, kind?: z.in
     clearTimeout(timer);
   }
 }
-// Only a loopback callback can be out of the browser's reach, so only then does the user paste it.
-export function loopback(signInUrl: string) {
-  try {
-    const host = new URL(new URL(signInUrl).searchParams.get("redirect_uri") ?? "").hostname;
-    return ["127.0.0.1", "localhost", "[::1]"].includes(host);
-  } catch {
-    return false;
-  }
-}
+export { loopback };
 function next(r?: Row) {
   if (!r) return "";
   if (!r.trusted) return " It stays off until the user trusts it.";
@@ -390,8 +383,8 @@ export function agentTools(runtime: Runtime, taken: Set<string>) {
               ". MCP Proxy messages you here when the sign-in ends. " +
               endTurn +
               (loopback(url)
-                ? " If the user pastes the address their browser showed after consent, call " +
-                  "mcp_proxy_finish_sign_in with it."
+                ? " If the browser can't reach this computer after consent, the user pastes the address it ended on " +
+                  "into the card. If they paste it to you instead, call mcp_proxy_finish_sign_in with it."
                 : ""),
           };
         }),

@@ -10,6 +10,7 @@ import { z } from "zod";
 import { Store, digest } from "./store";
 import { cancelSignIn, change, read, signInLink } from "../shared/contracts";
 import { loopback } from "./tools";
+import { signInView } from "../client/sign-in-state";
 import { pluginCaller, type CallPlugin, type InvokePluginRpc } from "./call-plugin/index";
 import type { AttentionItem } from "./call-plugin/attention";
 
@@ -952,6 +953,87 @@ describe("the proxy takes the next step and tells the agent that asked", () => {
       });
       expect((await p2.rpc(read, { scope: "workspace:ws-a" })).rows[0].trusted).toBe(false);
     }
+  });
+
+  it("tells every agent that asked for the same MCP, once each", async () => {
+    const p = await setup();
+    const target = await oauthMcp();
+    // Two agents add the same MCP before the user trusts it: both get the sign-in card, and both hear the end.
+    const { trust } = await added(p, target);
+    const other = p.inWorkspace("ws-a", "agent-other");
+    await other.call(await other.open(), "mcp_proxy_save", {
+      server: { name: "cloud", displayName: "Cloud", transport: "http", target, auth: "oauth" },
+      scope: "workspace",
+    });
+    await other.turnEnd();
+    await trustIt(p, trust);
+    await expect.poll(() => signInCards(p).map((c) => c.id)).toEqual(["agent-site", "agent-other"]);
+    await allow(signInCards(p)[0].item.data.url);
+    await expect.poll(() => p.sent.map((m) => m.id).sort()).toEqual(["agent-other", "agent-site"]);
+    await new Promise((r) => setTimeout(r, 300));
+    expect(p.sent).toHaveLength(2);
+    expect(new Set(p.sent.map((m) => m.text.split(".")[0]))).toEqual(
+      new Set(["MCP Proxy: the user signed in to Cloud"]),
+    );
+
+    // Two agents each start a sign-in: the second link replaces the first, and both agents hear how it ended,
+    // except one that finished it itself from a pasted address.
+    const q = await setup();
+    const docs = await oauthMcp();
+    const one = q.inWorkspace("ws-a", "agent-one"),
+      two = q.inWorkspace("ws-a", "agent-two"),
+      three = q.inWorkspace("ws-a", "agent-three");
+    const oneTools = await one.open();
+    await one.call(oneTools, "mcp_proxy_save", {
+      server: { name: "docs", displayName: "Docs", transport: "http", target: docs, auth: "oauth" },
+    });
+    for (const a of [one, two, three]) await a.call(await a.open(), "mcp_proxy_sign_in", { name: "docs" });
+    const latest = new URL((await q.rpc(read, { scope: "workspace:ws-a" })).rows[0].signIn!);
+    const pasted = latest.searchParams.get("redirect_uri") + "?code=ok&state=" + latest.searchParams.get("state");
+    expect(
+      (await two.call(await two.open(), "mcp_proxy_finish_sign_in", { name: "docs", callback: pasted })).text,
+    ).toContain("Signed in to docs");
+    await expect.poll(() => q.sent.map((m) => m.id).sort()).toEqual(["agent-one", "agent-three"]);
+    await new Promise((r) => setTimeout(r, 300));
+    expect(q.sent).toHaveLength(2);
+  });
+
+  it("finishes from an address the user pasted into the card, and tells the agent", async () => {
+    const p = await setup();
+    const { trust } = await added(p, await oauthMcp());
+    await trustIt(p, trust);
+    await expect.poll(() => signInCards(p).length).toBe(1);
+    const url = new URL(signInCards(p)[0].item.data.url);
+    // The fixture's callback is loopback, so the card offers the paste field.
+    expect(loopback(url.href)).toBe(true);
+    const row = async () => (await p.rpc(read, { scope: "workspace:ws-a" })).rows[0];
+    const pasted = url.searchParams.get("redirect_uri") + "?code=ok&state=" + url.searchParams.get("state");
+    // A wrong address fails on the card and leaves the sign-in waiting.
+    await expect(
+      p.rpc(signInLink, { id: (await row()).id, callback: "http://127.0.0.1:1/callback?code=x" }),
+    ).rejects.toThrow();
+    expect((await row()).status).toBe("Signing in");
+    expect(await p.rpc(signInLink, { id: (await row()).id, callback: " " + pasted + "\n" })).toEqual({});
+    await expect.poll(async () => (await row()).status).toBe("Connected");
+    expect((await row()).signedIn).toBe(true);
+    await expect
+      .poll(() => p.sent.map((m) => m.id + ": " + m.text.split(".")[0]))
+      .toEqual(["agent-site: MCP Proxy: the user signed in to Cloud"]);
+  });
+
+  it("shows why a sign-in failed on its card", async () => {
+    const p = await setup();
+    const { trust } = await added(p, await oauthMcp());
+    await trustIt(p, trust);
+    await expect.poll(() => signInCards(p).length).toBe(1);
+    await deny(signInCards(p)[0].item.data.url);
+    const row = async () => (await p.rpc(read, { scope: "workspace:ws-a" })).rows[0];
+    await expect
+      .poll(async () => (await row()).signInFailure)
+      .toBe("the provider declined the sign-in (access_denied)");
+    expect(signInView(await row(), true, signInCards(p)[0].item.data.url).text).toBe(
+      "Sign-in failed: the provider declined the sign-in (access_denied)",
+    );
   });
 
   it("never puts a link, code, state or token in a message or the activity log", async () => {

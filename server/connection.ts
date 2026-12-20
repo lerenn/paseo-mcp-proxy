@@ -108,6 +108,9 @@ export class Connection {
     this.drop();
     this.login.close();
   }
+  get signedIn() {
+    return !!this.secret.tokens;
+  }
   get signInUrl() {
     return this.login.pending;
   }

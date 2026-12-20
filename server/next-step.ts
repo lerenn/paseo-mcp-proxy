@@ -6,14 +6,15 @@ import type { SignInEvent } from "./connection";
 // Who asked for an MCP's trust or sign-in, so the proxy can take the next step and tell that agent how it went.
 // Keyed by scope and MCP ID, which survive edits to the definition. Holds names and plain words only.
 type Ask = {
-  agentId: string;
+  // Every agent that asked while this request was open, first asker first. Each one hears how it ended.
+  agents: string[];
   title: string;
   // trust: waiting for the user to trust it; then the proxy starts the sign-in itself. signIn: a sign-in is out.
   stage: "trust" | "signIn";
   // The end of the current sign-in the agent was told about. One message per sign-in.
   told?: SignInEvent["kind"];
-  // The agent is finishing this sign-in itself (a pasted address), so it already hears how it ends.
-  quiet?: boolean;
+  // Agents finishing this sign-in themselves (a pasted address): their tool answer already says how it ended.
+  quiet?: string[];
   at: number;
 };
 type State = { asks: Record<string, Ask>; outbox: Array<{ agentId: string; text: string }> };
@@ -77,8 +78,12 @@ export class NextStep {
   get(key: string) {
     return this.state.asks[key];
   }
+  // An agent asks for trust or a sign-in. While an earlier request for the same MCP is still open, the new agent
+  // joins it, so every asker hears the outcome; a finished one starts over with this agent.
   asked(key: string, stage: Ask["stage"], agentId: string, title: string) {
-    this.state.asks[key] = { agentId, title, stage, at: this.now() };
+    const open = this.state.asks[key];
+    const agents = open && !open.told ? [...open.agents.filter((a) => a !== agentId), agentId] : [agentId];
+    this.state.asks[key] = { agents, title, stage, at: this.now() };
     this.save();
   }
   forget(key: string) {
@@ -108,16 +113,18 @@ export class NextStep {
     }
     if (ask.told) return;
     ask.told = event.kind;
-    if (event.kind !== "expired" && !ask.quiet)
-      this.state.outbox.push({ agentId: ask.agentId, text: message(ask.title, event, search) });
+    if (event.kind !== "expired")
+      for (const agentId of ask.agents)
+        if (!ask.quiet?.includes(agentId)) this.state.outbox.push({ agentId, text: message(ask.title, event, search) });
     this.save();
     void this.flush();
   }
   // The asking agent finishes the sign-in with a pasted address: its tool answer says how it went.
   finishing(key: string, agentId: string, on: boolean) {
     const ask = this.state.asks[key];
-    if (ask?.stage !== "signIn" || ask.agentId !== agentId) return;
-    ask.quiet = on || undefined;
+    if (ask?.stage !== "signIn" || !ask.agents.includes(agentId)) return;
+    const quiet = (ask.quiet ?? []).filter((a) => a !== agentId);
+    ask.quiet = on ? [...quiet, agentId] : quiet.length ? quiet : undefined;
     this.save();
   }
   // After a restart: a sign-in that finished while the proxy was down still reaches the agent.
