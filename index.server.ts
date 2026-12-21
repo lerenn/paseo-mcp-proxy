@@ -150,6 +150,7 @@ export default function contribute(server: PluginServerContext) {
           rt.remove(id);
           if (action === "disconnect") rt.log(scope, name, "Disconnected");
         }
+        if (action === "cancelLogin") return { cancelled: !!rt.connections.get(id)?.cancelSignIn() };
         if (action === "login" || action === "finishLogin") {
           const c = rt.connections.get(id);
           if (!c || (prev.auth !== "oauth" && prev.auth !== "auto")) throw Error("Enable and trust the server first");
