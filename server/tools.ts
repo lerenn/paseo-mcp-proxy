@@ -6,6 +6,7 @@ import { z } from "zod";
 import { definition, signInCard, type change, type Row } from "../shared/contracts";
 import { digest, type Store } from "./store";
 import type { ProxyRuntime } from "./proxy";
+import type { SignInAttention } from "./attention";
 
 export type Capabilities = {
   tools?: boolean;
@@ -18,6 +19,7 @@ type Runtime = {
   apply: (input: RpcInput<typeof change>) => Promise<{ url?: string; cancelled?: boolean }>;
   scopeOf: (agent: Agent, paseo: PaseoApi) => Promise<string | undefined>;
   card: (agentId: string, data: z.infer<typeof signInCard.schema>) => void;
+  signIns?: SignInAttention;
 };
 const mcp = z.string().describe("MCP ID, as returned by mcp_proxy_list");
 
@@ -75,7 +77,7 @@ function next(r?: Row) {
 }
 
 export function agentTools(runtime: Runtime, taken: Set<string>) {
-  const { rt, store, apply, scopeOf, card } = runtime;
+  const { rt, store, apply, scopeOf, card, signIns } = runtime;
   // An open session retains its tools after the owner revokes access.
   function authorized() {
     try {
@@ -228,6 +230,7 @@ export function agentTools(runtime: Runtime, taken: Set<string>) {
           if (!url) throw Error("No sign-in page");
           const title = row.server.displayName ?? name;
           card(agent.id, { scope: row.scope, name, title, url });
+          void signIns?.asked({ id: row.id, agentId: agent.id, title, paste: loopback(url) });
           return {
             scope: row.scope,
             name,
