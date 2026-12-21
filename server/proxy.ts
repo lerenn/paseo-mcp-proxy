@@ -4,7 +4,7 @@ import { z } from "zod";
 import type { CallToolResult } from "@modelcontextprotocol/sdk/types.js";
 import { toolPrefix, toolName, workspaceId, type Row } from "../shared/contracts";
 import { EnvironmentError } from "./environment";
-import { Connection } from "./connection";
+import { Connection, type SignInEvent } from "./connection";
 import { Callbacks } from "./oauth";
 import { digest, Store, type WorkspaceInfo } from "./store";
 
@@ -16,6 +16,8 @@ export class ProxyRuntime {
   workspaces = new Map<string, WorkspaceInfo>();
   activity: string[] = [];
   connections = new Map<string, Connection>();
+  // Each connection's sign-in starts and ends, for whoever asked for the sign-in.
+  onSignIn?: (connection: Connection, event: SignInEvent) => void;
   callbacks = new Callbacks(() => {
     try {
       return this.store.load("").oauthCallback;
@@ -115,6 +117,8 @@ export class ProxyRuntime {
                   this.callbacks,
                   (workspaceId(root) ? this.workspaces.get(root)?.directory : root) || undefined,
                 );
+                const made = connection;
+                made.onSignIn = (event) => this.onSignIn?.(made, event);
                 this.connections.set(id, connection);
               }
               active.add(id);
@@ -142,6 +146,8 @@ export class ProxyRuntime {
             tools: connection?.tools.map((t) => t.name) ?? [],
             signIn: connection?.signInUrl,
             ...(connection?.signInCancelled ? { signInCancelled: true } : {}),
+            ...(connection?.signInFailure ? { signInFailure: connection.signInFailure } : {}),
+            ...(connection?.signedIn ? { signedIn: true } : {}),
           });
         }
       } catch {

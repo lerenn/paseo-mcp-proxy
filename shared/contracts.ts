@@ -16,6 +16,15 @@ const ownedParam = (key: string) =>
   ["client_id", "redirect_uri", "state", "response_type", "scope", "resource"].includes(key) ||
   key.startsWith("code_challenge");
 export const callbackUrl = (port: number) => "http://localhost:" + port + "/callback";
+// Only a loopback callback can be out of the browser's reach, so only then does the user paste it.
+export function loopback(signInUrl: string) {
+  try {
+    const host = new URL(new URL(signInUrl).searchParams.get("redirect_uri") ?? "").hostname;
+    return ["127.0.0.1", "localhost", "[::1]"].includes(host);
+  } catch {
+    return false;
+  }
+}
 // Where a callback listener for this redirect URI must bind, or undefined when it can't serve it.
 export function loopbackBinding(redirectUri: string) {
   const u = new URL(redirectUri);
@@ -25,6 +34,7 @@ export function loopbackBinding(redirectUri: string) {
 }
 const variable = z.string().regex(/^[A-Za-z_][A-Za-z0-9_]*$/, "Enter an environment variable name, such as MCP_TOKEN.");
 export const reference = /\$\{([A-Za-z_][A-Za-z0-9_]*)\}/g;
+const scope = z.string().regex(/^[\x21\x23-\x5b\x5d-\x7e]+$/, "Enter each scope without spaces or quotes.");
 export const definition = z
   .strictObject({
     name,
@@ -35,6 +45,9 @@ export const definition = z
     args: z.array(z.string()).default([]),
     auth: z.enum(["auto", "none", "key", "oauth"]).default("none"),
     keyEnv: variable.optional(),
+    // OAuth scopes to ask for at sign-in, with a dynamically registered client or a manual one. Without them the
+    // provider picks, often read-only.
+    scopes: z.array(scope).optional(),
     env: z.record(variable, z.string()).optional(),
     oauthClient: z
       .strictObject({
@@ -46,9 +59,7 @@ export const definition = z
           .string()
           .refine((s) => validUrl(s) && !s.includes("#"), "Enter an HTTP(S) redirect URI without credentials.")
           .optional(),
-        scopes: z
-          .array(z.string().regex(/^[\x21\x23-\x5b\x5d-\x7e]+$/, "Enter each scope without spaces or quotes."))
-          .optional(),
+        scopes: z.array(scope).optional(),
         // Extra authorization query parameters, such as a workspace hint or a provider's own scope parameter.
         authorizeParams: z
           .record(
@@ -74,8 +85,8 @@ export const definition = z
     if (d.keyEnv && d.auth !== "key")
       c.addIssue({ code: "custom", message: "API key variables require API key authentication." });
     if (d.env && d.transport !== "stdio") c.addIssue({ code: "custom", message: "Child environment requires stdio." });
-    if (d.oauthClient && d.oauthClient.port === undefined && !d.oauthClient.redirectUri)
-      c.addIssue({ code: "custom", message: "Enter a callback port or a redirect URI." });
+    if (d.scopes?.length && d.auth !== "oauth" && d.auth !== "auto")
+      c.addIssue({ code: "custom", message: "Scopes require Browser OAuth." });
     if (d.oauthClient && d.auth !== "oauth")
       c.addIssue({ code: "custom", message: "Manual clients require Browser OAuth." });
     if (
@@ -167,6 +178,10 @@ const row = z.object({
   tools: z.array(z.string()),
   signIn: z.string().optional(),
   signInCancelled: z.boolean().optional(),
+  // Why the last sign-in failed, in plain words (never a link, code or token).
+  signInFailure: z.string().optional(),
+  // It holds sign-in tokens, so its sign-in card tells how it went and the trust card stays short.
+  signedIn: z.boolean().optional(),
 });
 export type Row = z.infer<typeof row>;
 export const attention = defineRpc({

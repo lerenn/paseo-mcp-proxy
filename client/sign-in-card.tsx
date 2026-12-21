@@ -2,9 +2,10 @@ import { openExternalUrl, useRpc, type PluginTimelineItemProps } from "@getpaseo
 import { Icon } from "@getpaseo/plugin/client/ui";
 import { useMutation, useQuery } from "@tanstack/react-query";
 import { useState } from "react";
-import { Pressable, Text, View } from "react-native";
+import { Pressable, Text, TextInput, View } from "react-native";
 import type { z } from "zod";
-import { change, read, type signInCard } from "../shared/contracts";
+import { change, read, signInLink, type signInCard } from "../shared/contracts";
+import { signInView } from "./sign-in-state";
 
 type Data = z.infer<typeof signInCard.schema>;
 
@@ -13,8 +14,10 @@ export function SignInCard({ host, theme, item }: PluginTimelineItemProps<Data>)
   const { scope, name, title } = item.data;
   const c = theme.colors;
   const [url, setUrl] = useState(item.data.url);
+  const [pasted, setPasted] = useState("");
   const get = useRpc(read),
-    update = useRpc(change);
+    update = useRpc(change),
+    link = useRpc(signInLink);
   const query = useQuery({
     queryKey: ["mcp-proxy", host.id, { scope }],
     queryFn: () => get({ scope }),
@@ -43,29 +46,18 @@ export function SignInCard({ host, theme, item }: PluginTimelineItemProps<Data>)
     mutationFn: () => update({ action: "cancelLogin", scope, name, id: row?.id }),
     onSuccess: () => void query.refetch(),
   });
-  const busy = renew.isPending || cancel.isPending;
-  const status = !query.data ? "" : (row?.status ?? "Removed");
-  const connected = status === "Connected";
-  const waiting = status === "Signing in" && row?.signIn === url;
-  const replaced = status === "Signing in" && !waiting;
-  const retry = status === "Sign in required";
-  const cancelled = retry && !!row?.signInCancelled;
-  const error = renew.error ?? cancel.error;
-  const text = connected
-    ? "Connected · " + row!.tools.length + (row!.tools.length === 1 ? " tool" : " tools")
-    : waiting
-      ? "Waiting for you to sign in"
-      : replaced
-        ? "A newer sign-in link replaced this one"
-        : cancelled
-          ? "Sign-in cancelled"
-          : retry
-            ? "The link expired or sign-in failed"
-          : status === "Removed"
-            ? "This MCP was removed"
-            : status;
-  const tone =
-    connected ? c.statusSuccess : waiting || replaced || cancelled || !status ? c.foregroundMuted : c.statusWarning;
+  // The browser couldn't reach this computer after consent: finish with the address it ended on.
+  const finish = useMutation({
+    mutationFn: () => link({ id: row!.id, callback: pasted.trim() }),
+    onSuccess: () => {
+      setPasted("");
+      void query.refetch();
+    },
+  });
+  const busy = renew.isPending || cancel.isPending || finish.isPending;
+  const { text, tone: toneName, connected, waiting, retry, cancelled, paste } = signInView(row, !!query.data, url);
+  const error = renew.error ?? cancel.error ?? finish.error;
+  const tone = toneName === "success" ? c.statusSuccess : toneName === "muted" ? c.foregroundMuted : c.statusWarning;
   const button = (label: string, onPress: () => void, plain = false) => (
     <Pressable
       accessibilityRole="button"
@@ -147,6 +139,37 @@ export function SignInCard({ host, theme, item }: PluginTimelineItemProps<Data>)
         </View>
       )}
       {retry && button(cancelled ? "Sign in again" : "New link", () => renew.mutate())}
+      {paste && (
+        <View style={{ flexBasis: "100%", gap: 6 }}>
+          <Text style={{ color: c.foregroundMuted, fontSize: 12 }}>
+            Browser can't load the page after sign-in? Paste the address it ended on.
+          </Text>
+          <View style={{ flexDirection: "row", gap: 8, alignItems: "center" }}>
+            <TextInput
+              value={pasted}
+              onChangeText={setPasted}
+              placeholder="http://localhost:…/callback?code=…"
+              placeholderTextColor={c.foregroundMuted}
+              autoCapitalize="none"
+              autoCorrect={false}
+              accessibilityLabel={"Address after sign-in, " + title}
+              onSubmitEditing={() => pasted.trim() && finish.mutate()}
+              style={{
+                flex: 1,
+                minWidth: 0,
+                paddingVertical: 7,
+                paddingHorizontal: 10,
+                borderRadius: 8,
+                borderWidth: 1,
+                borderColor: c.border,
+                color: c.foreground,
+                fontSize: 13,
+              }}
+            />
+            {button("Finish", () => pasted.trim() && finish.mutate(), true)}
+          </View>
+        </View>
+      )}
     </View>
   );
 }

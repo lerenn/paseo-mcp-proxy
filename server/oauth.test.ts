@@ -178,7 +178,8 @@ it("validates redirect URIs and finds where a loopback one binds", () => {
   const base = { name: "acme", transport: "http", target: "https://mcp.example.com", auth: "oauth" };
   const parse = (oauthClient: object) =>
     definition.safeParse({ ...base, oauthClient: { id: "acme-client", ...oauthClient } }).success;
-  expect(parse({})).toBe(false);
+  // Neither is needed when the shared callback covers the app's redirect; without it, sign-in says what's missing.
+  expect(parse({})).toBe(true);
   expect(parse({ redirectUri: "http://user:pw@127.0.0.1:8090/cb" })).toBe(false);
   expect(parse({ redirectUri: "ftp://127.0.0.1/cb" })).toBe(false);
   expect(parse({ redirectUri: "http://127.0.0.1:8090/cb#x" })).toBe(false);
@@ -276,4 +277,16 @@ it("preserves the listener's trailing slash for an exact manual redirect URI", a
   expect((await fetch(local + query)).status).toBe(404);
   expect(await (await fetch(local + "/" + query)).text()).toContain("Connected");
   expect(forms[0].get("redirect_uri")).toBe(url);
+});
+
+it("says a manual client without the shared callback needs its port or redirect URI", async () => {
+  const { origin } = await provider();
+  const d = definition.parse({
+    name: "acme",
+    transport: "http",
+    target: origin,
+    auth: "oauth",
+    oauthClient: { id: "app" },
+  });
+  await expect(login(d).begin(origin, () => {})).rejects.toThrow("needs a callback port or redirect URI");
 });

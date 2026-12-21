@@ -8,6 +8,14 @@ import type { Definition } from "../shared/contracts";
 import type { Secret } from "./store";
 import { Login, SignInRequired, type Callbacks } from "./oauth";
 
+// How a browser sign-in went, in plain words only: never a link, code, state or token.
+export type SignInEvent =
+  | { kind: "started" }
+  | { kind: "connected"; tools: number }
+  | { kind: "failed"; reason: string }
+  | { kind: "cancelled" }
+  | { kind: "expired" };
+
 export class Connection {
   client?: ProxyClient;
   tools: Tool[] = [];
@@ -16,6 +24,8 @@ export class Connection {
   signInCancelled = false;
   // Why the last sign-in failed, in plain words; an expired link is not a failure.
   signInFailure?: string;
+  // Told of each sign-in's start and end, so whoever asked for it can hear how it went.
+  onSignIn?: (event: SignInEvent) => void;
   private login: Login;
   private pending?: Promise<void>;
   private next = 0;
@@ -47,7 +57,7 @@ export class Connection {
     // Where a local command runs: the project root, or the workspace directory for a workspace MCP.
     private cwd?: string,
   ) {
-    this.login = new Login(secret, persist, this.d.oauthClient, environmentSecret, callbacks);
+    this.login = new Login(secret, persist, this.d.oauthClient, environmentSecret, callbacks, this.d.scopes);
   }
   private transport(transport: Definition["transport"]) {
     const { target, auth, header, args } = this.d;
@@ -98,6 +108,9 @@ export class Connection {
     this.drop();
     this.login.close();
   }
+  get signedIn() {
+    return !!this.secret.tokens;
+  }
   get signInUrl() {
     return this.login.pending;
   }
@@ -111,6 +124,7 @@ export class Connection {
     this.signInCancelled = true;
     this.next = Infinity;
     this.log("Sign-in cancelled");
+    this.onSignIn?.({ kind: "cancelled" });
     return true;
   }
   async signIn() {
@@ -120,12 +134,24 @@ export class Connection {
     this.status = "Signing in";
     this.next = Infinity;
     try {
-      return await this.login.begin(this.d.target, (ok, expired) => {
+      const url = await this.login.begin(this.d.target, (ok, expired, reason) => {
         this.status = ok ? "Connecting" : "Sign in required";
-        if (!ok && !expired) this.signInFailure = "the provider did not accept it";
+        if (!ok && !expired) this.signInFailure = reason ?? "the provider did not accept it";
         this.next = 0;
-        void this.refresh();
+        const refreshed = this.refresh();
+        if (!ok)
+          return this.onSignIn?.(expired ? { kind: "expired" } : { kind: "failed", reason: this.signInFailure! });
+        // Signed in: say so once the tools are listed, or why it still isn't connected.
+        void refreshed.then(() =>
+          this.onSignIn?.(
+            this.status === "Connected"
+              ? { kind: "connected", tools: this.tools.length }
+              : { kind: "failed", reason: "it signed in, but the MCP did not connect (" + this.status + ")" },
+          ),
+        );
       });
+      this.onSignIn?.({ kind: "started" });
+      return url;
     } catch (e) {
       this.status = "Sign in required";
       this.signInFailure = e instanceof Error ? e.message.replace(/\.$/, "") : "the sign-in did not start";

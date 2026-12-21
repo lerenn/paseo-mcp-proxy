@@ -15,6 +15,7 @@ import {
   type Definition,
 } from "../shared/contracts";
 import { DefinitionDetails } from "./definition";
+import { trustedLine } from "./sign-in-state";
 
 type Theme = PluginTimelineItemProps<unknown>["theme"];
 type ReadData = z.output<typeof read.output>;
@@ -164,21 +165,18 @@ export function TrustCard({ host, theme, item }: PluginTimelineItemProps<z.infer
         ]}
       />
     );
-  if (row.trusted)
+  if (row.trusted) {
+    const line = trustedLine(row);
     return (
       <Frame
         theme={theme}
         icon="ShieldCheck"
         iconColor={c.statusSuccess}
         title={title + " is trusted in " + where}
-        lines={[
-          {
-            text: row.status + (row.status === "Connected" ? " · " + row.tools.length + " tools" : ""),
-            tone: row.status === "Connected" ? c.statusSuccess : undefined,
-          },
-        ]}
+        lines={[{ text: line.text, tone: line.connected ? c.statusSuccess : undefined }]}
       />
     );
+  }
   const s = row.server;
   const local = s.transport === "stdio";
   return (
