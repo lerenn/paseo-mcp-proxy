@@ -3,7 +3,7 @@ import { environment } from "./environment";
 import { readPrivate } from "./private";
 import { join, dirname } from "node:path";
 import { createHash, randomUUID } from "node:crypto";
-import { config, type Definition } from "../shared/contracts";
+import { config, defaultGroups, workspaceId, type Definition } from "../shared/contracts";
 import type { OAuthClientInformationMixed, OAuthTokens } from "@modelcontextprotocol/sdk/shared/auth.js";
 export type Secret = {
   binding?: string;
@@ -27,6 +27,8 @@ function save(path: string, value: unknown) {
   renameSync(temp, path);
 }
 type Kind = "client" | "key";
+// Where a workspace is, kept for workspaces that have their own MCPs so they reconnect after a restart.
+export type WorkspaceInfo = { project: string; directory: string; name: string };
 const kinds: Kind[] = ["client", "key"];
 export function digest(...values: unknown[]) {
   return createHash("sha256").update(JSON.stringify(values)).digest("hex");
@@ -39,6 +41,7 @@ export class Store {
     trusted: Record<string, string>;
     secrets: Record<string, Secret>;
     credentials: Record<string, { binding?: string; value: string }>;
+    workspaces: Record<string, WorkspaceInfo>;
   };
   constructor(private home: string) {
     const dir = join(home, "plugin-data/lerenn/paseo-mcp-proxy");
@@ -46,10 +49,27 @@ export class Store {
     this.file = join(dir, "private.json");
     // Holds keys and tokens, so it is read only as a private file.
     const saved = JSON.parse(readPrivate(this.file, 64 * 1024 * 1024) ?? "{}");
-    this.state = { disconnected: {}, disabled: {}, trusted: {}, secrets: {}, credentials: {}, ...saved };
+    this.state = {
+      disconnected: {},
+      disabled: {},
+      trusted: {},
+      secrets: {},
+      credentials: {},
+      workspaces: {},
+      ...saved,
+    };
   }
   path(scope: string) {
     if (!scope) return join(this.home, "plugins/lerenn/mcp-proxy/config.json");
+    // Workspace MCPs live with the daemon, never in a repository.
+    const workspace = workspaceId(scope);
+    if (workspace !== undefined)
+      return join(
+        this.home,
+        "plugin-data/lerenn/paseo-mcp-proxy/workspaces",
+        digest(workspace).slice(0, 32),
+        "config.json",
+      );
     let path = scope;
     for (const part of [".paseo", "plugins", "mcp-proxy", "config.json"]) {
       path = join(path, part);
@@ -61,7 +81,7 @@ export class Store {
   }
   environment(scope: string) {
     const file = (root: string) => join(dirname(this.path(root)), ".env");
-    return environment(file(""), scope ? file(scope) : undefined);
+    return environment(file(""), scope && !workspaceId(scope) ? file(scope) : undefined);
   }
   approval(scope: string, d: Definition, env = this.environment(scope)) {
     const inputs = env.projectInputs(d);
@@ -79,7 +99,19 @@ export class Store {
     return Object.hasOwn(this.state.trusted, id);
   }
   trustedProjects() {
-    return new Set(Object.values(this.state.trusted));
+    return new Set(Object.values(this.state.trusted).filter((scope) => !workspaceId(scope)));
+  }
+  groups() {
+    return this.load("").groups ?? defaultGroups;
+  }
+  workspaces() {
+    return this.state.workspaces;
+  }
+  setWorkspace(scope: string, info: WorkspaceInfo) {
+    const saved = this.state.workspaces[scope];
+    if (saved && JSON.stringify(saved) === JSON.stringify(info)) return;
+    this.state.workspaces[scope] = info;
+    this.persist();
   }
   trust(id: string, scope: string) {
     if (!this.trusted(id)) {
@@ -128,7 +160,8 @@ export class Store {
     this.persist();
   }
   endpoint(scope: string, d: Definition) {
-    const { disabled, disabledTools, displayName, instructions, ...endpoint } = d;
+    // Who gets it (groups) is a label too: moving an MCP between groups keeps its key.
+    const { disabled, disabledTools, displayName, instructions, groups, ...endpoint } = d;
     return digest(scope, endpoint);
   }
   secret(scope: string, d: Definition, resolved = d) {

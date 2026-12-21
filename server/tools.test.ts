@@ -1,4 +1,4 @@
-import { afterEach, describe, expect, it } from "vitest";
+import { afterAll, afterEach, describe, expect, it } from "vitest";
 import { mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -7,7 +7,7 @@ import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { StreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/streamableHttp.js";
 import type { AgentToolDefinition, PluginServerContext } from "@getpaseo/plugin/server";
 import { z } from "zod";
-import { Store } from "./store";
+import { Store, digest } from "./store";
 import { cancelSignIn, change, read, signInLink } from "../shared/contracts";
 import { loopback } from "./tools";
 import { pluginCaller, type CallPlugin, type InvokePluginRpc } from "./call-plugin/index";
@@ -94,7 +94,14 @@ function consumer(kind: "present" | "absent" = "present") {
     last: () => sets.at(-1)?.items,
   };
 }
-function plugin(deps: { call?: CallPlugin; setTimer?: (run: () => void, ms: number) => { cancel(): void } } = {}) {
+type Place = { projectRootPath: string; workspaceDirectory: string; name: string };
+function plugin(
+  deps: {
+    call?: CallPlugin;
+    setTimer?: (run: () => void, ms: number) => { cancel(): void };
+    workspaces?: Record<string, Place>;
+  } = {},
+) {
   const dir = mkdtempSync(join(tmpdir(), "tools-"));
   cleanup.push(() => rmSync(dir, { recursive: true, force: true }));
   const store = new Store(dir);
@@ -124,6 +131,7 @@ function plugin(deps: { call?: CallPlugin; setTimer?: (run: () => void, ms: numb
     const cards: unknown[] = [];
     const paseo = {
       projects: { list: async () => ({ projects: [] }) },
+      workspaces: { ref: (id: string) => ({ refresh: async () => deps.workspaces?.[id] ?? null }) },
       agents: { ref: (id: string) => ({ timeline: { append: async (item: unknown) => cards.push({ id, item }) } }) },
     };
     const agent = { id: "agent-1234567", title: "Docs helper", workspaceId: null, cwd: "/example/app" };
@@ -140,7 +148,24 @@ function plugin(deps: { call?: CallPlugin; setTimer?: (run: () => void, ms: numb
     }
     const rpc = (contract: unknown, input: unknown) => handlers.get(contract)!(input, ctx);
     const turnEnd = () => hooks.get("agent.turn.after")!({ agent, turnId: "turn" }, ctx);
-    return { dir, store, open, call, cards, rpc, turnEnd };
+    // An agent in a workspace: opens with its tools, calls them, and ends its turn.
+    const inWorkspace = (workspaceId: string, id = "agent-" + workspaceId) => {
+      const me = { ...agent, id, workspaceId, cwd: deps.workspaces?.[workspaceId]?.workspaceDirectory ?? "/" };
+      const here = { ...ctx, agent: me };
+      return {
+        open: async () => {
+          const request = { cwd: me.cwd, workspaceId, purpose: "interactive", tools: [] };
+          const result = await hooks.get("agent.open.before")!({ request }, here);
+          return (result?.tools ?? []) as AgentToolDefinition[];
+        },
+        call: async (tools: AgentToolDefinition[], name: string, input: unknown) => {
+          const tool = tools.find((t) => t.name === name)!;
+          return tool.execute(tool.input.parse(input), here as never);
+        },
+        turnEnd: () => hooks.get("agent.turn.after")!({ agent: me, turnId: "turn" }, here),
+      };
+    };
+    return { dir, store, open, call, cards, rpc, turnEnd, inWorkspace };
   });
 }
 const names = (tools: AgentToolDefinition[]) => tools.map((t) => t.name).filter((n) => n.startsWith("mcp_proxy_"));
@@ -153,6 +178,7 @@ it("attaches the management tools only when the global config opts in", async ()
     "mcp_proxy_list",
     "mcp_proxy_save",
     "mcp_proxy_change",
+    "mcp_proxy_join_group",
     "mcp_proxy_sign_in",
     "mcp_proxy_finish_sign_in",
   ]);
@@ -162,7 +188,7 @@ it("attaches the management tools only when the global config opts in", async ()
     "mcp_proxy_save",
   );
   const taken = [{ name: "mcp_proxy_list", description: "", input: z.object({}), execute: () => ({}) }];
-  expect(names(await open({ tools: taken }))).toHaveLength(5);
+  expect(names(await open({ tools: taken }))).toHaveLength(6);
   for (const tool of await open()) expect(() => z.toJSONSchema(tool.input)).not.toThrow();
 });
 
@@ -542,6 +568,171 @@ describe("pending sign-ins for an attention consumer", () => {
     expect(inbox.sets).toEqual([]);
     await expect.poll(() => inbox.live(), { timeout: 5000 }).toEqual([]);
   }, 10_000);
+});
+
+describe("workspace, project and group MCPs", () => {
+  // Two workspaces of one project, and a third elsewhere. None of these addresses answer.
+  // Project MCPs live in the project folder, so the projects are real folders.
+  const root = mkdtempSync(join(tmpdir(), "places-"));
+  afterAll(() => rmSync(root, { recursive: true, force: true }));
+  const home = join(root, "home"),
+    acmeRoot = join(root, "acme");
+  const places = {
+    "ws-a": { projectRootPath: home, workspaceDirectory: join(home, "a"), name: "Site" },
+    "ws-b": { projectRootPath: home, workspaceDirectory: join(home, "b"), name: "Notes" },
+    "ws-c": { projectRootPath: acmeRoot, workspaceDirectory: acmeRoot, name: "Acme" },
+  };
+  const remote = (name: string, port = 9) => ({ name, transport: "http", target: "http://127.0.0.1:" + port + "/mcp" });
+  type Listed = {
+    group: string | null;
+    mcps: Array<{ name: string; scope: string; used: boolean; trusted: boolean; server: { target: string } }>;
+  };
+  async function setup() {
+    const p = await plugin({ workspaces: places });
+    p.store.write("", { servers: [], disabled: [], agentTools: true });
+    return p;
+  }
+  async function uses(p: Awaited<ReturnType<typeof setup>>, ws: string) {
+    const me = p.inWorkspace(ws);
+    const listed = (await me.call(await me.open(), "mcp_proxy_list", {})).structuredContent as Listed;
+    return listed.mcps.filter((m) => m.used).map((m) => m.name + "@" + m.scope + ":" + m.server.target.split(":")[2]);
+  }
+
+  it("keeps an agent's workspace MCP off until the user trusts it from the chat card, and only there", async () => {
+    const p = await setup();
+    const site = p.inWorkspace("ws-a");
+    const saved = await site.call(await site.open(), "mcp_proxy_save", {
+      server: { ...remote("cloud"), displayName: "Cloud" },
+      scope: "workspace",
+    });
+    expect(saved.text).toContain("Added cloud to this workspace. Status: Trust required.");
+    expect(saved.text).toContain("stays off until the user trusts it");
+    // Saved with the daemon, not in the project.
+    expect(p.store.load("workspace:ws-a").servers.map((s) => s.name)).toEqual(["cloud"]);
+    expect(p.store.path("workspace:ws-a").startsWith(join(p.dir, "plugin-data"))).toBe(true);
+    expect(await uses(p, "ws-a")).toEqual([]);
+
+    await site.turnEnd();
+    const [{ item }] = p.cards as Array<{ item: { kind: string; data: { scope: string; id: string } } }>;
+    expect(item).toMatchObject({ kind: "trust", data: { scope: "workspace:ws-a", name: "cloud", title: "Cloud" } });
+    await p.rpc(change, { action: "trust", scope: item.data.scope, name: "cloud", id: item.data.id });
+    expect(await uses(p, "ws-a")).toEqual(["cloud@workspace:9/mcp"]);
+    // The other workspace of the same project doesn't get it.
+    expect(await uses(p, "ws-b")).toEqual([]);
+  });
+
+  it("trusts only the definition the card showed", async () => {
+    const p = await setup();
+    const site = p.inWorkspace("ws-a");
+    const tools = await site.open();
+    await site.call(tools, "mcp_proxy_save", { server: remote("cloud"), scope: "workspace" });
+    await site.turnEnd();
+    const { data } = (p.cards[0] as { item: { data: { id: string } } }).item;
+    await site.call(tools, "mcp_proxy_save", { server: remote("cloud", 10), scope: "workspace" });
+    await expect(
+      p.rpc(change, { action: "trust", scope: "workspace:ws-a", name: "cloud", id: data.id }),
+    ).rejects.toThrow("Definition changed");
+    expect(await uses(p, "ws-a")).toEqual([]);
+  });
+
+  it("picks the workspace over the project over global for one ID", async () => {
+    const p = await setup();
+    const site = p.inWorkspace("ws-a");
+    const tools = await site.open();
+    await site.call(tools, "mcp_proxy_save", { server: remote("cloud", 9) });
+    expect(await uses(p, "ws-a")).toEqual(["cloud@global:9/mcp"]);
+    await site.call(tools, "mcp_proxy_save", { server: remote("cloud", 10), scope: "project" });
+    const project = p.store.load(home).servers[0];
+    await p.rpc(change, { action: "trust", scope: home, name: "cloud", id: digest(home, project) });
+    expect(await uses(p, "ws-b")).toEqual(["cloud@project:10/mcp"]);
+    await site.call(tools, "mcp_proxy_save", { server: remote("cloud", 11), scope: "workspace" });
+    const own = p.store.load("workspace:ws-a").servers[0];
+    await p.rpc(change, { action: "trust", scope: "workspace:ws-a", name: "cloud", id: digest("workspace:ws-a", own) });
+    expect(await uses(p, "ws-a")).toEqual(["cloud@workspace:11/mcp"]);
+    expect(await uses(p, "ws-b")).toEqual(["cloud@project:10/mcp"]);
+    expect(await uses(p, "ws-c")).toEqual(["cloud@global:9/mcp"]);
+    // Acting on a scope that isn't the one in use names it.
+    const removed = await site.call(tools, "mcp_proxy_change", { name: "cloud", action: "remove", scope: "project" });
+    expect(removed.text).toBe("Removed the project MCP cloud.");
+    expect(await uses(p, "ws-b")).toEqual(["cloud@global:9/mcp"]);
+  });
+
+  it("gives group MCPs to workspaces and projects in the group, a workspace's own group winning", async () => {
+    const p = await setup();
+    const acme = p.inWorkspace("ws-c");
+    const tools = await acme.open();
+    await acme.call(tools, "mcp_proxy_save", { server: remote("tickets"), scope: "group", groups: ["work"] });
+    await acme.call(tools, "mcp_proxy_save", { server: remote("browser") });
+    expect(p.store.load("").servers.find((s) => s.name === "tickets")?.groups).toEqual(["work"]);
+    expect(await uses(p, "ws-c")).toEqual(["browser@global:9/mcp"]);
+
+    // An agent only asks; the card does it.
+    const asked = await acme.call(tools, "mcp_proxy_join_group", { group: "Work", scope: "project" });
+    expect(asked.text).toContain("Nothing changes until they press it");
+    expect(p.store.groups().find((g) => g.name === "work")?.projects).toEqual([]);
+    await acme.turnEnd();
+    expect((p.cards[0] as { item: unknown }).item).toMatchObject({
+      kind: "group",
+      data: { scope: acmeRoot, group: "work", groupTitle: "Work" },
+    });
+    await p.rpc(change, { action: "setGroup", scope: acmeRoot, name: "work", group: "work" });
+    expect(await uses(p, "ws-c")).toEqual(["tickets@group:9/mcp", "browser@global:9/mcp"]);
+
+    // Most workspaces share one project, so a workspace picks its own group.
+    await p.rpc(change, { action: "setGroup", scope: home, name: "work", group: "work" });
+    await p.rpc(change, { action: "setGroup", scope: "workspace:ws-a", name: "personal", group: "personal" });
+    expect(await uses(p, "ws-a")).toEqual(["browser@global:9/mcp"]);
+    expect(await uses(p, "ws-b")).toEqual(["tickets@group:9/mcp", "browser@global:9/mcp"]);
+    const listed = (await p.inWorkspace("ws-a").call(tools, "mcp_proxy_list", {})).structuredContent as Listed;
+    expect(listed.group).toBe("personal");
+    // One group per place: moving it takes it out of the other.
+    await p.rpc(change, { action: "setGroup", scope: "workspace:ws-a", name: "work", group: "work" });
+    expect(p.store.groups().map((g) => [g.name, g.workspaces])).toEqual([
+      ["work", ["ws-a"]],
+      ["personal", []],
+    ]);
+    await p.rpc(change, { action: "setGroup", scope: "workspace:ws-a", name: "work", group: null });
+    expect(p.store.groups().flatMap((g) => g.workspaces)).toEqual([]);
+  });
+
+  it("adds, renames and removes groups, keeping MCPs that only one group gets", async () => {
+    const p = await setup();
+    await p.rpc(change, { action: "addGroup", scope: "", name: "x", group: "Side projects" });
+    await p.rpc(change, { action: "renameGroup", scope: "", name: "side-projects", group: "Weekend" });
+    expect(p.store.groups().map((g) => g.displayName)).toEqual(["Work", "Personal", "Weekend"]);
+    const acme = p.inWorkspace("ws-c");
+    const tools = await acme.open();
+    await acme.call(tools, "mcp_proxy_save", { server: remote("game"), scope: "group", groups: ["side-projects"] });
+    await acme.call(tools, "mcp_proxy_save", {
+      server: remote("shared"),
+      scope: "group",
+      groups: ["work", "side-projects"],
+    });
+    await expect(p.rpc(change, { action: "removeGroup", scope: "", name: "side-projects" })).rejects.toThrow(
+      "Only this group gets game",
+    );
+    await acme.call(tools, "mcp_proxy_change", { name: "game", action: "remove" });
+    await p.rpc(change, { action: "removeGroup", scope: "", name: "side-projects" });
+    expect(p.store.load("").servers.find((s) => s.name === "shared")?.groups).toEqual(["work"]);
+    expect(p.store.groups().map((g) => g.name)).toEqual(["work", "personal"]);
+    // Unknown groups and groups on a project MCP are refused.
+    const bad = await acme.call(tools, "mcp_proxy_save", { server: remote("x"), scope: "group", groups: ["nope"] });
+    expect(bad).toMatchObject({ isError: true, text: "Save failed: No group with ID nope." });
+    const project = await acme.call(tools, "mcp_proxy_save", {
+      server: { ...remote("x"), groups: ["work"] },
+      scope: "project",
+    });
+    expect(project).toMatchObject({ isError: true, text: "Save failed: Groups apply to global MCPs only." });
+  });
+
+  it("names the workspaces in groups for the screen", async () => {
+    const p = await setup();
+    await p.rpc(change, { action: "setGroup", scope: "workspace:ws-b", name: "personal", group: "personal" });
+    const data = await p.rpc(read, { scope: "workspace:ws-b" });
+    expect(data.group).toBe("personal");
+    expect(data.workspaces).toEqual({ "workspace:ws-b": { name: "Notes", project: home, group: "personal" } });
+    await expect(p.rpc(read, { scope: "workspace:gone" })).rejects.toThrow("Unknown workspace");
+  });
 });
 
 it("blocks existing sessions from listing or adding commands after opt-out", async () => {

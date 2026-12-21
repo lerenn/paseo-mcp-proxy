@@ -15,6 +15,24 @@ Use **Agent instructions** in the MCP editor to describe when to use a connectio
 
 - Global settings live in `~/.paseo/plugins/lerenn/mcp-proxy/config.json`. Set `PASEO_HOME` to change the daemon home.
 - Project settings live in `<project root>/.paseo/plugins/mcp-proxy/config.json`. Paseo workspaces sharing a project root share its configuration.
+- Workspace settings belong to one Paseo workspace and live with the daemon, under `$PASEO_HOME/plugin-data/lerenn/paseo-mcp-proxy/workspaces/`, never in a repository. Pick a workspace in the place list (top right; search reaches every workspace) to add MCPs to it.
+
+An agent gets global MCPs, its group's MCPs, its project's MCPs and its workspace's MCPs. For one MCP ID, the workspace wins over the project, and the project over global.
+
+### Groups
+
+Groups hold projects and single workspaces; they start as **Work** and **Personal**. A workspace's own group wins over its project's, which helps when many workspaces share one project root. A global MCP with `"groups": ["work"]` reaches only agents in those groups; without `groups` it reaches every agent. Choose this under **Who gets it** in the MCP editor, put a project or workspace in a group from **Groups** or from the **Group** row of its MCPs, and add, rename or remove groups in **Groups**. Groups live in the global config.json:
+
+```json
+{
+  "groups": [
+    { "name": "work", "displayName": "Work", "projects": ["/srv/acme-api"], "workspaces": ["<workspace id>"] },
+    { "name": "personal", "displayName": "Personal" }
+  ]
+}
+```
+
+A project or workspace is in one group at most. A group can't be removed while it is the only group of an MCP.
 - The UI and file use the same schema. This project example hides a global server called `billing` and defines two servers.
 
 ```json
@@ -105,23 +123,26 @@ Other MCP clients on the daemon host (a terminal coding agent, an editor) can us
 
 The proxy then serves a Streamable HTTP MCP server at `http://127.0.0.1:43200/mcp`, bound to loopback only. Requests need `Authorization: Bearer <key>`. On first start the proxy writes a random key to `$PASEO_HOME/plugin-data/lerenn/paseo-mcp-proxy/endpoint.key` with mode 0600. Set `keyFile` to use another file; relative paths resolve beside config.json. The key file must be a regular file of the user running Paseo, not a symlink, with mode 0600 or tighter, and hold at least 16 characters; otherwise the endpoint stays off and Activity says why. The key never appears in config.json or the activity log.
 
-The endpoint offers the effective global MCPs with the same names, trust, `disabled` and `disabledTools` rules and rechecks as session tools, and each MCP's instructions as server instructions. Each listed MCP tool carries `_meta` with `paseo-mcp-proxy/server` (the MCP ID) and `paseo-mcp-proxy/tool` (the upstream tool name), so clients can group tools without parsing names; `mcp_search` and `mcp_call` have none. Project MCPs are not exposed. Results pass through as the MCP returned them (content, structured content, error flag). Calls appear in the activity log with `via endpoint`. Each request reads the current tool list, so clients see changes on their next list. Removing `endpoint` closes the server; changing the port or key file restarts it. A busy port is retried every three seconds; the activity log notes it once and again when the endpoint is back. The endpoint follows `toolMode` unless `endpoint.tools` sets `"all"` or `"search"`; use `"all"` for clients that find tools by name or schema. Project configuration files ignore `endpoint`.
+The endpoint offers the effective global MCPs with the same names, trust, `disabled` and `disabledTools` rules and rechecks as session tools, and each MCP's instructions as server instructions. Each listed MCP tool carries `_meta` with `paseo-mcp-proxy/server` (the MCP ID) and `paseo-mcp-proxy/tool` (the upstream tool name), so clients can group tools without parsing names; `mcp_search` and `mcp_call` have none. Results pass through as the MCP returned them (content, structured content, error flag). Calls appear in the activity log with `via endpoint`. Each request reads the current tool list, so clients see changes on their next list. Removing `endpoint` closes the server; changing the port or key file restarts it. A busy port is retried every three seconds; the activity log notes it once and again when the endpoint is back. The endpoint follows `toolMode` unless `endpoint.tools` sets `"all"` or `"search"`; use `"all"` for clients that find tools by name or schema. Project configuration files ignore `endpoint`.
+
+The endpoint serves the global MCPs that are for everyone. To also serve the global MCPs of some groups, list them by name or ID: `"endpoint": { "port": 43200, "groups": ["Work"] }`. Project and workspace MCPs are never served.
 
 Run `npm run typecheck` and `npm test` locally. Tests use loopback servers and a child process.
 
 ## Agent tools
 
-Set `"agentTools": true` in the global config.json to let agents manage MCPs from chat. It is off by default. Each new interactive session then gets five tools:
+Set `"agentTools": true` in the global config.json to let agents manage MCPs from chat. It is off by default. Each new interactive session then gets six tools:
 
-- `mcp_proxy_list` lists the MCPs this workspace uses, with scope, status, tool count and definition.
-- `mcp_proxy_save` adds a global MCP or replaces the one with the same ID. It takes the same definition as config.json, plus an optional `key` or `clientSecret`.
-- `mcp_proxy_change` connects, disconnects, enables, disables or removes an MCP, or cancels a sign-in that is waiting.
+- `mcp_proxy_list` lists the MCPs that reach this workspace, with scope (global, group, project or workspace), whether this agent uses it, status, tool count and definition, plus the groups and this workspace's group.
+- `mcp_proxy_save` adds an MCP or replaces the one with the same ID in the same scope. `scope` is `global` (default), `group` (with `groups`, default this workspace's group), `project` or `workspace`. It takes the same definition as config.json, plus an optional `key` or `clientSecret`. A project or workspace MCP stays off until you press **Trust** on the card the agent puts in its chat; the card shows what it reaches or runs, and trusts only that exact definition.
+- `mcp_proxy_change` connects, disconnects, enables, disables or removes an MCP, or cancels a sign-in that is waiting. It acts on the definition the agent uses unless `scope` names another.
+- `mcp_proxy_join_group` asks to put this workspace (or its project) in a group. Nothing changes until you press the button on the card it puts in the chat.
 - `mcp_proxy_sign_in` starts a browser sign-in and, when the turn ends, puts a card in the agent's chat. The card has a button that opens the sign-in page, and shows **Connected** with the tool count when sign-in completes. **Cancel** stops a waiting sign-in. A shared callback listener stays open until the last sign-in ends. If the link expires, **New link** starts again; after a cancel, **Sign in again** does.
 - `mcp_proxy_finish_sign_in` finishes a sign-in with the callback URL from the browser, when the browser cannot reach the daemon.
 
 While a sign-in an agent started is waiting, MCP Proxy also offers it to an attention plugin, if one is installed that serves `follow.attention-set`: one item per MCP, naming the agent that asked last. Its button opens a fresh sign-in link on every press (`mcp-proxy.sign-in-link`), takes the pasted callback address when the redirect is loopback, and removing the item cancels the sign-in (`mcp-proxy.cancel-sign-in`). The item holds only the MCP ID and plain words, and clears once the MCP is connected. Without such a plugin nothing changes.
 
-Agents change MCPs through the same checks as the MCP Proxy screen, and each change appears in **Activity** with the agent's name. Agents can add local commands to the global config, which run with daemon privileges, so enable this only for agents you trust with the daemon. Agents cannot trust project definitions. Background agents and providers without attached tools get no agent tools.
+Agents change MCPs through the same checks as the MCP Proxy screen, and each change appears in **Activity** with the agent's name. Agents can add local commands to the global config, which run with daemon privileges, so enable this only for agents you trust with the daemon. Agents cannot trust project or workspace definitions, and cannot change groups. Background agents and providers without attached tools get no agent tools.
 
 ## Environment variables
 

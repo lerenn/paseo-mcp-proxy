@@ -8,6 +8,7 @@ import { z } from "zod";
 import type { AgentToolContext } from "@getpaseo/plugin/server";
 import type { ProxyRuntime } from "./proxy";
 import { createPrivate, readPrivate } from "./private";
+import { groupName, type Group } from "../shared/contracts";
 
 // Reads the bearer key, creating a random one readable only by the daemon user on first use.
 export function endpointKey(file: string) {
@@ -27,7 +28,7 @@ export function endpointKey(file: string) {
   return key;
 }
 
-// Serves the global scope's effective MCPs to local clients, through the same call path as agent tools.
+// Serves the effective global MCPs, plus those of the chosen groups, to local clients through the agent tool call path.
 export class Endpoint {
   private listener?: ReturnType<typeof createServer>;
   private current = "";
@@ -108,17 +109,18 @@ export class Endpoint {
       return;
     }
     // Stateless: each request lists the tools current at that moment.
-    let mode: "all" | "search" | undefined;
+    let settings;
     try {
-      mode = this.rt.store.load("").endpoint?.tools;
+      settings = this.rt.store.load("").endpoint;
     } catch {}
-    const { tools, instructions } = await this.rt.session("", new Set(), "endpoint", mode);
+    const groups = this.groups(settings?.groups ?? []);
+    const { tools, instructions } = await this.rt.session("", new Set(), "endpoint", settings?.tools, groups);
     const mcp = new Server(
       { name: "paseo-mcp-proxy", version: "1" },
       { capabilities: { tools: {} }, ...(instructions.length ? { instructions: instructions.join("\n\n") } : {}) },
     );
     // Lets clients group tools by MCP without parsing names; mcp_search and mcp_call have no origin.
-    const origins = new Map(this.rt.available("").map((m) => [m.name, m]));
+    const origins = new Map(this.rt.available("", groups).map((m) => [m.name, m]));
     mcp.setRequestHandler(ListToolsRequestSchema, () => ({
       tools: tools.map((t) => {
         const origin = origins.get(t.name);
@@ -158,6 +160,18 @@ export class Endpoint {
     });
     await mcp.connect(transport);
     await transport.handleRequest(req, res);
+  }
+  // Accepts a group's ID or its name, e.g. "work" or "Work".
+  private groups(wanted: string[]) {
+    if (!wanted.length) return [];
+    let groups: Group[] = [];
+    try {
+      groups = this.rt.store.groups();
+    } catch {}
+    const keys = new Set(wanted.map((w) => w.toLowerCase()));
+    return groups
+      .filter((g) => keys.has(g.name.toLowerCase()) || keys.has(groupName(g).toLowerCase()))
+      .map((g) => g.name);
   }
   close() {
     this.listener?.closeAllConnections();

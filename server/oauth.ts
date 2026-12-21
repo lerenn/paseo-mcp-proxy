@@ -220,7 +220,7 @@ export class Login implements OAuthClientProvider {
         done(false, true);
       }, 600000);
       // Configured scopes win over the scopes a server advertises.
-      await auth(this, { serverUrl, fetchFn, scope: this.scope });
+      await auth(this, { serverUrl, scope: this.scope, fetchFn });
       if (!this.url) throw Error();
       return this.url;
     } catch (error) {

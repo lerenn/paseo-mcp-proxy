@@ -44,6 +44,8 @@ export class Connection {
     private environmentKey?: string,
     environmentSecret?: string,
     callbacks?: Callbacks,
+    // Where a local command runs: the project root, or the workspace directory for a workspace MCP.
+    private cwd?: string,
   ) {
     this.login = new Login(secret, persist, this.d.oauthClient, environmentSecret, callbacks);
   }
@@ -54,7 +56,7 @@ export class Connection {
       return new StdioClientTransport({
         command: target,
         args,
-        cwd: this.scope || undefined,
+        cwd: this.cwd,
         stderr: "ignore",
         env: key ? { ...this.d.env, [header]: key } : this.d.env,
       });

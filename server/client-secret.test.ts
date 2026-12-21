@@ -77,6 +77,22 @@ it("keeps a manual client's secret when a setting that doesn't identify the clie
   expect(new Store(dir).clientSecret("", { ...moved, displayName: "Example Slack" })).toBe("example-secret");
 });
 
+it("keeps the sign-in and the secret when only who gets the MCP changes", () => {
+  const dir = mkdtempSync(join(tmpdir(), "mcp-proxy-"));
+  cleanup.push(() => rmSync(dir, { recursive: true, force: true }));
+  const store = new Store(dir);
+  store.secret("", slack).tokens = tokens;
+  store.setClientSecret("", slack, "example-secret");
+  store.secret("", slack).tokens = tokens;
+  const work = { ...slack, groups: ["work"] };
+  store.replace("", slack, work);
+  expect(store.secret("", work).tokens).toEqual(tokens);
+  expect(store.clientSecret("", work)).toBe("example-secret");
+  const everyone = { ...work, groups: undefined };
+  store.replace("", work, everyone);
+  expect(new Store(dir).secret("", everyone).tokens).toEqual(tokens);
+});
+
 it("drops the secret and the tokens when the client ID or target changes", async () => {
   const { dir, save } = await plugin();
   await save(slack, undefined, { clientSecret: "example-secret" });
@@ -121,5 +137,23 @@ it("migrates a secret stored with the whole definition", async () => {
   await save(moved, slack);
   expect(new Store(dir).clientSecret("", moved)).toBe("example-secret");
   expect(new Store(dir).secret("", moved).tokens).toBeUndefined();
+  expect(readFileSync(privateFile(dir), "utf8")).not.toContain("example-refresh");
+});
+
+it("keeps the client secret and drops the tokens when scopes or authorize parameters change", async () => {
+  const { dir, save } = await plugin();
+  const scoped = { ...slack, oauthClient: { id: "T000", port: 43127, scopes: ["docs:read"] } };
+  await save(scoped, undefined, { clientSecret: "example-secret" });
+  let store = new Store(dir);
+  store.secret("", scoped).tokens = tokens;
+  store.persist();
+  const wider = {
+    ...scoped,
+    oauthClient: { ...scoped.oauthClient, scopes: ["docs:read", "docs:write"], authorizeParams: { team: "T000" } },
+  };
+  await save(wider, scoped);
+  store = new Store(dir);
+  expect(store.clientSecret("", wider)).toBe("example-secret");
+  expect(store.secret("", wider).tokens).toBeUndefined();
   expect(readFileSync(privateFile(dir), "utf8")).not.toContain("example-refresh");
 });
