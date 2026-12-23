@@ -250,6 +250,8 @@ export class ProxyRuntime {
         };
       }
       this.log(scope, c.d.name, tool + " failed" + (via && " via " + via));
+      // What the server itself answered. Other errors stay out: they can hold its address or a response body.
+      if (error instanceof McpError && !signal.aborted) return { isError: true, text: error.message };
       return { isError: true, text: "MCP call failed or cancelled." };
     }
   }

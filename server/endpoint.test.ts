@@ -17,6 +17,7 @@ import { StreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
 import { z } from "zod";
+import { CallToolRequestSchema, McpError } from "@modelcontextprotocol/sdk/types.js";
 import type { AgentToolContext } from "@getpaseo/plugin/server";
 import { Store } from "./store";
 import { ProxyRuntime } from "./proxy";
@@ -465,4 +466,28 @@ it("keeps the sign-in and old approvals when a limit is set or absent", async ()
   expect(store.endpoint("", { ...d, timeoutSeconds: 120 })).toBe(store.endpoint("", d));
   // Paseo itself ends a tool call after 10 minutes.
   for (const bad of [0, 1.5, 541]) expect(definition.safeParse({ ...d, timeoutSeconds: bad }).success).toBe(false);
+});
+
+it("passes on the server's own error message when it refuses a call", async () => {
+  const target = await fixture((mcp) => {
+    mcp.registerTool("export", { inputSchema: {} }, () => ({ content: [] }));
+    mcp.server.setRequestHandler(CallToolRequestSchema, () => {
+      throw new McpError(-32602, "Only queues you own can be exported.");
+    });
+  });
+  const dir = mkdtempSync(join(tmpdir(), "refused-"));
+  const store = new Store(dir);
+  const rt = new ProxyRuntime(store);
+  cleanup.push(
+    () => rmSync(dir, { recursive: true, force: true }),
+    () => rt.close(),
+  );
+  store.write("", { servers: [definition.parse({ name: "desk", transport: "http", target })], disabled: [] });
+  await rt.ready("");
+  const [c] = rt.connections.values();
+  const result = await rt.invoke("", c, "export", {}, new AbortController().signal);
+  expect(result.isError).toBe(true);
+  expect(result.text).toContain("Only queues you own can be exported.");
+  // Activity never holds what a server said.
+  expect(rt.activity.join("\n")).not.toContain("queues you own");
 });
