@@ -11,6 +11,10 @@ export function mcpId(displayName: string) {
     .replace(/^-|-$/g, "");
 }
 export const instructionLimit = 500;
+// Seconds a tool call may take, unless its MCP sets timeoutSeconds. Paseo itself ends a tool call after 10 minutes,
+// so an MCP's own limit stays under that.
+export const callLimit = 300;
+const maxCallLimit = 540;
 // Authorization parameters the sign-in flow owns.
 const ownedParam = (key: string) =>
   ["client_id", "redirect_uri", "state", "response_type", "scope", "resource"].includes(key) ||
@@ -77,6 +81,14 @@ export const definition = z
       .regex(/^[A-Za-z0-9_-]+$/)
       .default("Authorization"),
     disabledTools: z.array(z.string()).default([]),
+    // No default here: a new key would change every saved definition's digest, and with it its trust.
+    timeoutSeconds: z
+      .number()
+      .int()
+      .min(1)
+      .max(maxCallLimit)
+      .optional()
+      .describe("Longest a tool call may take, in seconds. Default " + callLimit + "."),
     disabled: z.boolean().default(false),
     // Global only: just the agents whose workspace or project is in one of these groups get this MCP.
     groups: z.array(name).optional(),

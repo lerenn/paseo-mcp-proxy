@@ -61,6 +61,7 @@
 <tr><td><code>env</code></td><td>Local command environment, for example <code>{"TOKEN":"${SERVICE_KEY}"}</code>. Commands, arguments, URLs and client IDs also support <code>${NAME}</code>.</td></tr>
 <tr><td><code>disabled</code></td><td>Set to <code>true</code> inside a definition to pause it. At file level, list inherited names to hide.</td></tr>
 <tr><td><code>disabledTools</code></td><td>Array of upstream tool names to exclude before prefixing.</td></tr>
+<tr><td><code>timeoutSeconds</code></td><td>Longest a tool call may take, from 1 to 540 seconds. Defaults to 300. A remote server that sends nothing at all is dropped after 5 minutes whatever the limit.</td></tr>
 </tbody></table>
 <p>On a headless daemon, add <code>oauthCallback</code> to the global file so the browser's consent redirect reaches the daemon: <code>{ "oauthCallback": { "url": "https://dev-box.example.ts.net/mcp-callback", "port": 43128 } }</code>. Sign-ins register <code>url</code> as the redirect URI, except for clients with an explicit <code>redirectUri</code>, and a listener on <code>host</code> (default <code>127.0.0.1</code>) and <code>port</code> opens while one is pending. Put a reverse proxy or tailnet name in front of it. The listener answers only the path of <code>url</code>, or <code>path</code> when the proxy strips its prefix.</p>
 <h2>Agent tools</h2>
