@@ -28,6 +28,14 @@ export function endpointKey(file: string) {
   return key;
 }
 
+// The JSON Schema of a tool's input, made once: the proxy keeps the same input until its MCP lists its tools again.
+const schemas = new WeakMap<z.ZodType, { type: "object" }>();
+function schemaOf(input: z.ZodType) {
+  let schema = schemas.get(input);
+  if (!schema) schemas.set(input, (schema = z.toJSONSchema(input) as { type: "object" }));
+  return schema;
+}
+
 // Serves the effective global MCPs, plus those of the chosen groups, to local clients through the agent tool call path.
 export class Endpoint {
   private listener?: ReturnType<typeof createServer>;
@@ -127,7 +135,7 @@ export class Endpoint {
         return {
           name: t.name,
           description: t.description,
-          inputSchema: z.toJSONSchema(t.input) as { type: "object" },
+          inputSchema: schemaOf(t.input),
           ...(origin
             ? { _meta: { "paseo-mcp-proxy/server": origin.mcp, "paseo-mcp-proxy/tool": origin.tool.name } }
             : {}),

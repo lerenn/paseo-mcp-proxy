@@ -1,4 +1,4 @@
-import { afterEach, expect, it } from "vitest";
+import { afterEach, expect, it, vi } from "vitest";
 import { chmodSync, mkdtempSync, rmSync, readFileSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -384,4 +384,143 @@ it("reads the key only from a private regular file and never serves with an empt
   expect(await up(port)).toBe(false);
   expect(rt.activity[0]).toContain("endpoint · ");
   expect(rt.activity[0]).toContain("too short");
+});
+
+// An MCP that takes any number of connections, as a changed definition opens a new one.
+async function manyFixture() {
+  const server = createServer(async (req, res) => {
+    const mcp = new McpServer({ name: "fixture", version: "1" });
+    const say = (text: string) => ({ content: [{ type: "text" as const, text }] });
+    mcp.registerTool("echo", { inputSchema: { word: z.string() } }, ({ word }) => say(word));
+    mcp.registerTool("erase", { inputSchema: {} }, () => say("erased"));
+    mcp.registerTool("export", { inputSchema: { ms: z.number() } }, async ({ ms }) => {
+      await new Promise((r) => setTimeout(r, ms));
+      return say("exported");
+    });
+    const http = new StreamableHTTPServerTransport({ sessionIdGenerator: undefined });
+    await mcp.connect(http);
+    await http.handleRequest(req, res);
+  });
+  await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+  cleanup.push(() => {
+    server.closeAllConnections();
+    server.close();
+  });
+  return "http://127.0.0.1:" + (server.address() as { port: number }).port;
+}
+
+// An endpoint over two MCPs, one of them only for the group "work", with every upstream schema read counted.
+async function countedSetup() {
+  const dir = mkdtempSync(join(tmpdir(), "counted-"));
+  const store = new Store(dir);
+  const rt = new ProxyRuntime(store);
+  cleanup.push(
+    () => rmSync(dir, { recursive: true, force: true }),
+    () => rt.close(),
+  );
+  const d = definition.parse({ name: "desk", transport: "http", target: await manyFixture() });
+  const lab = { ...d, name: "lab", groups: ["work"] };
+  const port = await freePort();
+  const endpoint = { port, tools: "all" as const };
+  const write = (servers: (typeof d)[], more = {}) =>
+    store.write("", { servers, disabled: [], endpoint: { ...endpoint, ...more } });
+  write([d, lab]);
+  await rt.ready("", ["work"]);
+  const reads = new Map<string, number>();
+  for (const c of rt.connections.values())
+    c.tools = c.tools.map((t) => {
+      const { properties, ...rest } = t.inputSchema;
+      const name = c.d.name + "_" + t.name;
+      const inputSchema = Object.defineProperty({ ...rest }, "properties", {
+        enumerable: true,
+        get: () => (reads.set(name, (reads.get(name) ?? 0) + 1), properties),
+      }) as typeof t.inputSchema;
+      return { ...t, inputSchema };
+    });
+  const keyFile = join(dir, "endpoint.key");
+  const served = new Endpoint(rt, keyFile);
+  cleanup.push(() => served.close());
+  served.sync();
+  await until(() => up(port));
+  const local = await client(port, endpointKey(keyFile));
+  const names = async () => (await local.listTools()).tools.map((t) => t.name).sort();
+  const text = async (name: string, args: Record<string, unknown> = {}) =>
+    ((await local.callTool({ name, arguments: args })).content as { text: string }[])[0].text;
+  return { rt, d, lab, write, reads, local, names, text };
+}
+
+it("reads only the called tool's schema on a call, and each schema once until its MCP lists its tools again", async () => {
+  const { rt, reads, text, names } = await countedSetup();
+  expect(await text("desk_echo", { word: "hi" })).toBe("hi");
+  expect([...reads.keys()]).toEqual(["desk_echo"]);
+  const once = reads.get("desk_echo");
+  await text("desk_echo", { word: "again" });
+  expect(reads.get("desk_echo")).toBe(once);
+  await names();
+  const listed = new Map(reads);
+  await names();
+  expect(reads).toEqual(listed);
+  // A new listing brings a new schema: used at once, for the list and for checking arguments.
+  const [c] = [...rt.connections.values()].filter((c) => c.d.name === "desk");
+  c.tools = c.tools.map((t) =>
+    t.name === "echo"
+      ? { ...t, inputSchema: { type: "object", properties: { word: { type: "number" } }, required: ["word"] } }
+      : t,
+  );
+  expect(await text("desk_echo", { word: "hi" })).toContain("expected number");
+});
+
+it("never runs a tool the client can't list, and follows every change at once", async () => {
+  const { rt, d, lab, write, names, text } = await countedSetup();
+  const invoke = vi.spyOn(rt, "invoke");
+  const refused = async (name: string) => {
+    expect(await names()).not.toContain(name);
+    expect(await text(name, { word: "x" })).toBe("MCP tool unavailable.");
+    expect(invoke).not.toHaveBeenCalled();
+  };
+  const works = async (name: string) => {
+    expect(await names()).toContain(name);
+    expect(await text(name, { word: "x" })).toBe("x");
+    invoke.mockClear();
+  };
+  await works("desk_echo");
+  await refused("lab_echo");
+  await refused("nobody_echo");
+  // The group is served, then not.
+  write([d, lab], { groups: ["work"] });
+  await works("lab_echo");
+  write([d, lab]);
+  await refused("lab_echo");
+  // One tool switched off, then on; its sibling stays.
+  write([{ ...d, disabledTools: ["echo"] }, lab]);
+  await refused("desk_echo");
+  expect(await text("desk_erase")).toBe("erased");
+  invoke.mockClear();
+  write([d, lab]);
+  await works("desk_echo");
+  // The MCP paused, removed and added again.
+  write([{ ...d, disabled: true }, lab]);
+  await refused("desk_echo");
+  write([lab]);
+  await refused("desk_echo");
+  write([d, lab]);
+  await works("desk_echo");
+  // The server itself drops a tool.
+  const [c] = [...rt.connections.values()].filter((c) => c.d.name === "desk");
+  c.tools = c.tools.filter((t) => t.name !== "echo");
+  await refused("desk_echo");
+});
+
+it("runs slow calls side by side and lets a quick one pass them", async () => {
+  const { text } = await countedSetup();
+  await text("desk_echo", { word: "warm" });
+  const done: string[] = [];
+  const started = Date.now();
+  await Promise.all([
+    text("desk_export", { ms: 1500 }).then(() => done.push("slow")),
+    text("desk_export", { ms: 1500 }).then(() => done.push("slow")),
+    text("desk_echo", { word: "quick" }).then(() => done.push("quick")),
+  ]);
+  expect(done).toEqual(["quick", "slow", "slow"]);
+  expect(Date.now() - started).toBeLessThan(2900);
 });
