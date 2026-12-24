@@ -1,14 +1,25 @@
 import { setTimeout, clearTimeout } from "node:timers";
 import type { AgentToolDefinition } from "@getpaseo/plugin/server";
 import { z } from "zod";
-import type { CallToolResult } from "@modelcontextprotocol/sdk/types.js";
-import { toolPrefix, toolName, workspaceId, type Row } from "../shared/contracts";
+import { ErrorCode, McpError, type CallToolResult } from "@modelcontextprotocol/sdk/types.js";
+import { callLimit, toolPrefix, toolName, workspaceId, type Row } from "../shared/contracts";
 import { EnvironmentError } from "./environment";
 import { Connection, type SignInEvent } from "./connection";
 import { Callbacks } from "./oauth";
 import { digest, Store, type WorkspaceInfo } from "./store";
 
 const searchLimit = 10;
+
+// Our own limit ran out, or Node gave up on a server that sent nothing for 5 minutes. A cancelled call and an error
+// the server returned are not timeouts, though the SDK may give them the same code.
+function timedOut(error: unknown, limit: number) {
+  if (error instanceof McpError)
+    return (
+      error.code === ErrorCode.RequestTimeout && (error.data as { timeout?: number } | undefined)?.timeout === limit
+    );
+  const cause = error instanceof Error ? (error.cause as { code?: string } | undefined) : undefined;
+  return cause?.code === "UND_ERR_HEADERS_TIMEOUT";
+}
 
 export class ProxyRuntime {
   projects = new Set<string>();
@@ -211,9 +222,12 @@ export class ProxyRuntime {
   }
   // `via` names a non-agent client in the activity log.
   async invoke(scope: string, c: Connection, tool: string, args: unknown, signal: AbortSignal, via = "") {
+    const limit = (c.d.timeoutSeconds ?? callLimit) * 1000;
+    const started = Date.now();
     try {
       const response = await c.client!.callTool({ name: tool, arguments: args as Record<string, unknown> }, undefined, {
         signal,
+        timeout: limit,
       });
       this.log(scope, c.d.name, tool + (response.isError ? " failed" : " succeeded") + (via && " via " + via));
       const result = {
@@ -225,7 +239,19 @@ export class ProxyRuntime {
       return result;
     } catch (error) {
       c.checkAuthentication(error);
+      if (timedOut(error, limit)) {
+        const after = Math.round((Date.now() - started) / 1000) + " s";
+        this.log(scope, c.d.name, tool + " timed out after " + after + (via && " via " + via));
+        return {
+          isError: true,
+          text:
+            `No answer from ${c.d.name} after ${after}, so MCP Proxy stopped waiting. The call may still have gone ` +
+            "through, so check before you repeat it. The limit is timeoutSeconds in this MCP's definition.",
+        };
+      }
       this.log(scope, c.d.name, tool + " failed" + (via && " via " + via));
+      // What the server itself answered. Other errors stay out: they can hold its address or a response body.
+      if (error instanceof McpError && !signal.aborted) return { isError: true, text: error.message };
       return { isError: true, text: "MCP call failed or cancelled." };
     }
   }

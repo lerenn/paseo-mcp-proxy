@@ -1,5 +1,14 @@
-import { afterEach, expect, it } from "vitest";
-import { chmodSync, mkdtempSync, rmSync, readFileSync, statSync, symlinkSync, writeFileSync } from "node:fs";
+import { afterEach, expect, it, vi } from "vitest";
+import {
+  chmodSync,
+  existsSync,
+  mkdtempSync,
+  rmSync,
+  readFileSync,
+  statSync,
+  symlinkSync,
+  writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createServer, request } from "node:http";
@@ -8,11 +17,12 @@ import { StreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
 import { z } from "zod";
+import { CallToolRequestSchema, McpError } from "@modelcontextprotocol/sdk/types.js";
 import type { AgentToolContext } from "@getpaseo/plugin/server";
 import { Store } from "./store";
 import { ProxyRuntime } from "./proxy";
 import { Endpoint, endpointKey, url } from "./endpoint";
-import { definition } from "../shared/contracts";
+import { callLimit, definition } from "../shared/contracts";
 
 const cleanup: Array<() => unknown> = [];
 afterEach(async () => {
@@ -384,4 +394,100 @@ it("reads the key only from a private regular file and never serves with an empt
   expect(await up(port)).toBe(false);
   expect(rt.activity[0]).toContain("endpoint · ");
   expect(rt.activity[0]).toContain("too short");
+});
+
+async function slowSetup(limit?: number) {
+  const target = await fixture((mcp) =>
+    mcp.registerTool("export", { inputSchema: { ms: z.number() } }, async ({ ms }) => {
+      await new Promise((r) => setTimeout(r, ms));
+      return { content: [{ type: "text", text: "exported" }] };
+    }),
+  );
+  const dir = mkdtempSync(join(tmpdir(), "limit-"));
+  const store = new Store(dir);
+  const rt = new ProxyRuntime(store);
+  cleanup.push(
+    () => rmSync(dir, { recursive: true, force: true }),
+    () => rt.close(),
+  );
+  const d = definition.parse({ name: "desk", transport: "http", target, ...(limit ? { timeoutSeconds: limit } : {}) });
+  store.write("", { servers: [d], disabled: [] });
+  await rt.ready("");
+  return { rt, store, d, dir };
+}
+
+it("ends a call at the MCP's own limit and says so, from mcp_call, a direct tool and the endpoint", async () => {
+  const { rt, store, d, dir } = await slowSetup(1);
+  const context = { signal: new AbortController().signal } as AgentToolContext;
+  const port = await freePort();
+  store.write("", { servers: [d], disabled: [], endpoint: { port } });
+  const keyFile = join(dir, "endpoint.key");
+  const endpoint = new Endpoint(rt, keyFile);
+  cleanup.push(() => endpoint.close());
+  endpoint.sync();
+  await until(() => up(port));
+  const local = await client(port, endpointKey(keyFile));
+  const direct = (await rt.session("", new Set(), "", "all")).tools.find((t) => t.name === "desk_export")!;
+  const call = (await rt.session("", new Set(), "", "search")).tools.find((t) => t.name === "mcp_call")!;
+  const slow = { name: "desk_export", arguments: { ms: 4000 } };
+  const [one, two, three] = await Promise.all([
+    call.execute(slow, context),
+    direct.execute(slow.arguments, context),
+    local.callTool(slow),
+  ]);
+  const said = /^No answer from desk after 1 s, so MCP Proxy stopped waiting\..*may still have gone through/;
+  for (const result of [one, two]) {
+    expect(result.isError).toBe(true);
+    expect(result.text).toMatch(said);
+    expect(result.text).toContain("timeoutSeconds");
+  }
+  expect(three.isError).toBe(true);
+  expect((three.content as { text: string }[])[0].text).toMatch(said);
+  expect(rt.activity.filter((a) => a.includes("export timed out after 1 s"))).toHaveLength(3);
+  // The connection survives, and a call inside the limit still works.
+  expect((await direct.execute({ ms: 200 }, context)).text).toContain("exported");
+});
+
+it("gives calls 5 minutes by default, and a cancelled call is not called a timeout", async () => {
+  const { rt } = await slowSetup();
+  const [c] = rt.connections.values();
+  const spy = vi.spyOn(c.client!, "callTool");
+  const stop = new AbortController();
+  const pending = rt.invoke("", c, "export", { ms: 4000 }, stop.signal);
+  setTimeout(() => stop.abort(), 50);
+  expect((await pending).text).toBe("MCP call failed or cancelled.");
+  expect(callLimit).toBe(300);
+  expect(spy.mock.calls[0][2]).toMatchObject({ timeout: 300_000 });
+});
+
+it("keeps the sign-in and old approvals when a limit is set or absent", async () => {
+  const { store, d } = await slowSetup();
+  expect(d).not.toHaveProperty("timeoutSeconds");
+  expect(store.endpoint("", { ...d, timeoutSeconds: 120 })).toBe(store.endpoint("", d));
+  // Paseo itself ends a tool call after 10 minutes.
+  for (const bad of [0, 1.5, 541]) expect(definition.safeParse({ ...d, timeoutSeconds: bad }).success).toBe(false);
+});
+
+it("passes on the server's own error message when it refuses a call", async () => {
+  const target = await fixture((mcp) => {
+    mcp.registerTool("export", { inputSchema: {} }, () => ({ content: [] }));
+    mcp.server.setRequestHandler(CallToolRequestSchema, () => {
+      throw new McpError(-32602, "Only queues you own can be exported.");
+    });
+  });
+  const dir = mkdtempSync(join(tmpdir(), "refused-"));
+  const store = new Store(dir);
+  const rt = new ProxyRuntime(store);
+  cleanup.push(
+    () => rmSync(dir, { recursive: true, force: true }),
+    () => rt.close(),
+  );
+  store.write("", { servers: [definition.parse({ name: "desk", transport: "http", target })], disabled: [] });
+  await rt.ready("");
+  const [c] = rt.connections.values();
+  const result = await rt.invoke("", c, "export", {}, new AbortController().signal);
+  expect(result.isError).toBe(true);
+  expect(result.text).toContain("Only queues you own can be exported.");
+  // Activity never holds what a server said.
+  expect(rt.activity.join("\n")).not.toContain("queues you own");
 });

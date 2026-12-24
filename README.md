@@ -60,6 +60,8 @@ A project or workspace is in one group at most. A group can't be removed while i
 
 The UI generates a stable `name` ID from `displayName`. Spaces and punctuation become a single hyphen. Existing IDs stay unchanged when you edit the display name. The UI defaults to `auto`, which tries Streamable HTTP and falls back to legacy SSE at the same URL on HTTP 400, 404, 405 or 415 during initialization. Use `http` for Streamable HTTP, `sse` for legacy SSE and `stdio` for a local executable. Local commands run directly on the daemon host with the project's working directory for project servers. Use an absolute executable path when possible.
 
+A tool call may take 5 minutes. Set `timeoutSeconds` (1 to 540) on an entry to change that for one MCP. When a call reaches the limit, the agent is told which MCP did not answer and after how long; the call may still have gone through on the server. Paseo itself ends a tool call after 10 minutes, and a remote server that sends nothing at all is dropped after 5 minutes whatever the limit.
+
 Servers inherit by name. A project entry replaces the global entry even while awaiting trust. Set `disabled: true` on an entry to pause it. Removing an override restores inheritance unless hidden. Malformed configuration blocks tool injection for the affected scope.
 
 Review each discovered project definition in **MCPs** before trusting it. Approval is bound to the project path and parsed definition. Editing a definition through **Save and trust** grants approval. A changed file definition requires separate approval unless already trusted. Trusting a command allows it to execute with daemon privileges. Approval covers the command and its arguments, not changes to executable contents.
