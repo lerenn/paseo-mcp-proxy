@@ -1,3 +1,4 @@
+import { randomUUID } from "node:crypto";
 import { mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import { dirname } from "node:path";
 import type { PaseoApi } from "@getpaseo/client";
@@ -17,8 +18,14 @@ type Ask = {
   quiet?: string[];
   at: number;
 };
-type State = { asks: Record<string, Ask>; outbox: Array<{ agentId: string; text: string }> };
+// A message for an agent. `id` is its Paseo message ID on every try, so Paseo drops a repeat of one that did arrive.
+type Message = { id: string; agentId: string; text: string; at: number };
+type State = { asks: Record<string, Ask>; outbox: Message[] };
+type Source = "kept" | "call";
 const keep = 7 * 24 * 3600 * 1000;
+// The wait after a failed try doubles from the first to the last of these. The first ends before the next 3 s check.
+const firstWait = 2500;
+const lastWait = 5 * 60 * 1000;
 
 export function askKey(scope: string, name: string) {
   return scope + "\n" + name;
@@ -51,13 +58,25 @@ export class NextStep {
   private state: State = { asks: {}, outbox: [] };
   private paseo?: PaseoApi;
   private sending?: Promise<void>;
+  // Failed tries per message and API, so one that keeps failing doesn't use up the other's turn.
+  private failed = new Map<string, { tries: number; next: number }>();
+  private waking = { tries: 0, next: 0, busy: false };
+  // `wake` calls one of the plugin's own RPCs over its own connection: that RPC's API sends what waits when no kept
+  // one works, such as on Paseo 0.22 after a restart, before any hook ran.
   constructor(
     private file: string,
+    private wake: () => Promise<unknown>,
     private now = Date.now,
   ) {
     try {
       const saved = JSON.parse(readFileSync(file, "utf8")) as Partial<State>;
-      this.state = { asks: saved.asks ?? {}, outbox: saved.outbox ?? [] };
+      const outbox = saved.outbox ?? [];
+      this.state = {
+        asks: saved.asks ?? {},
+        outbox: outbox.map((m) => ({ ...m, id: m.id ?? randomUUID(), at: m.at ?? this.now() })),
+      };
+      // Older versions saved no ID: keep the new one, so a restart between two tries doesn't change it.
+      if (outbox.some((m) => !m.id)) this.save();
     } catch {}
     for (const [key, ask] of Object.entries(this.state.asks))
       if (this.now() - ask.at > keep) delete this.state.asks[key];
@@ -67,13 +86,22 @@ export class NextStep {
     writeFileSync(this.file + ".tmp", JSON.stringify(this.state), { mode: 0o600 });
     renameSync(this.file + ".tmp", this.file);
   }
-  // Any hook or RPC hands over the Paseo API; messages wait for one, then go out.
+  // Keeps an API that lasts as long as the plugin: a hook's, or server.paseo (Paseo 0.23+). Never an RPC's, which
+  // Paseo 0.23 closes when the handler returns; that one goes to during().
   use(paseo: PaseoApi) {
     this.paseo = paseo;
-    if (this.state.outbox.length) void this.flush();
+    void this.flush();
   }
+  // The kept API, for work that outlives an RPC.
   api() {
     return this.paseo;
+  }
+  // Sends what still waits with an RPC's own API. The RPC awaits this, so the API is open until it ends.
+  async during(paseo: PaseoApi) {
+    if (!this.sending) await this.flush(paseo);
+  }
+  private queue(agentId: string, text: string) {
+    this.state.outbox.push({ id: randomUUID(), agentId, text, at: this.now() });
   }
   get(key: string) {
     return this.state.asks[key];
@@ -115,7 +143,7 @@ export class NextStep {
     ask.told = event.kind;
     if (event.kind !== "expired")
       for (const agentId of ask.agents)
-        if (!ask.quiet?.includes(agentId)) this.state.outbox.push({ agentId, text: message(ask.title, event, search) });
+        if (!ask.quiet?.includes(agentId)) this.queue(agentId, message(ask.title, event, search));
     this.save();
     void this.flush();
   }
@@ -134,34 +162,82 @@ export class NextStep {
       this.signIn(key, { kind: "connected", tools }, search);
   }
   tell(agentId: string, text: string) {
-    this.state.outbox.push({ agentId, text });
+    this.queue(agentId, text);
     this.save();
     void this.flush();
   }
-  // Sends in order. An archived or unknown agent gets nothing; the card and the MCP Proxy screen still show it.
-  flush(): Promise<void> {
-    if (this.sending || !this.paseo) return this.sending ?? Promise.resolve();
-    const paseo = this.paseo;
-    this.sending = (async () => {
-      while (this.state.outbox.length) {
-        const { agentId, text } = this.state.outbox[0];
-        try {
-          const agent = paseo.agents.ref(agentId);
-          const found = await agent.refresh();
-          // Queue behind a running turn (Paseo 0.21+); older hosts only know steer, which also never interrupts.
-          if (found && !found.agent.archivedAt)
-            await agent
-              .send(text, { activeTurnBehavior: "queue" as "steer" })
-              .catch(() => agent.send(text, { activeTurnBehavior: "steer" }));
-        } catch {}
-        this.state.outbox.shift();
-        this.save();
-      }
-    })().finally(() => {
-      this.sending = undefined;
-    });
+  // Sends what waits, in order per agent. A message leaves the outbox only when Paseo took it, when its agent is
+  // archived or unknown (the card and the MCP Proxy screen still show it), or after a week. The plugin calls this
+  // every few seconds, so one that failed goes out later.
+  flush(call?: PaseoApi): Promise<void> {
+    if (this.sending || !this.state.outbox.length) return this.sending ?? Promise.resolve();
+    if (!this.paseo && !call) return this.callSelf();
+    this.sending = this.sendAll(call)
+      .catch((error) => console.warn("MCP Proxy: could not save its messages for agents: " + reason(error)))
+      .finally(() => {
+        this.sending = undefined;
+        if (!call) void this.callSelf();
+      });
     return this.sending;
   }
+  private async callSelf() {
+    const w = this.waking;
+    if (!this.state.outbox.length) w.tries = w.next = 0;
+    else if (!w.busy && this.now() >= w.next) {
+      w.next = this.now() + wait(++w.tries);
+      w.busy = true;
+      // A failure needs no line of its own: the message stays in the outbox, and the next try comes.
+      await this.wake()
+        .catch(() => {})
+        .finally(() => (w.busy = false));
+    }
+  }
+  private async sendAll(call?: PaseoApi) {
+    const waiting = new Set<string>();
+    for (;;) {
+      const next = this.state.outbox.find((m) => !waiting.has(m.agentId));
+      if (!next) return;
+      if (this.now() - next.at > keep)
+        console.warn("MCP Proxy: gave up on a message for agent " + next.agentId + " after a week of failed tries");
+      else if (!(await this.deliver(next, "kept", this.paseo)) && !(await this.deliver(next, "call", call))) {
+        waiting.add(next.agentId);
+        continue;
+      }
+      this.state.outbox = this.state.outbox.filter((m) => m !== next);
+      for (const source of ["kept", "call"]) this.failed.delete(source + next.id);
+      this.save();
+    }
+  }
+  // True once nothing is left to do for this message.
+  private async deliver({ id, agentId, text }: Message, source: Source, paseo?: PaseoApi) {
+    const before = this.failed.get(source + id);
+    if (!paseo || (before && this.now() < before.next)) return false;
+    try {
+      const agent = paseo.agents.ref(agentId);
+      const found = await agent.refresh();
+      if (!found) console.warn("MCP Proxy: dropped a message for agent " + agentId + ", which Paseo doesn't know");
+      if (!found || found.agent.archivedAt) return true;
+      // Queue behind a running turn (Paseo 0.21+). Older hosts refuse the word before anything is sent and only know
+      // steer, which also never interrupts. After any other error the message may have arrived, so don't send it twice.
+      await agent.send(text, { activeTurnBehavior: "queue" as "steer", messageId: id }).catch((error) => {
+        if ((error as Error | undefined)?.name !== "ZodError") throw error;
+        return agent.send(text, { activeTurnBehavior: "steer", messageId: id });
+      });
+      return true;
+    } catch (error) {
+      const tries = (before?.tries ?? 0) + 1;
+      this.failed.set(source + id, { tries, next: this.now() + wait(tries) });
+      if (tries === 1)
+        console.warn("MCP Proxy: a message for agent " + agentId + " didn't go out, trying again: " + reason(error));
+      return false;
+    }
+  }
+}
+function wait(tries: number) {
+  return Math.min(firstWait * 2 ** (tries - 1), lastWait);
+}
+function reason(error: unknown) {
+  return error instanceof Error ? error.message : String(error);
 }
 
 // A trusted definition stays trusted when only the OAuth scopes it asks for change: scopes are a request the

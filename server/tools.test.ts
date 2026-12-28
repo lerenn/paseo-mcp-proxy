@@ -8,7 +8,7 @@ import { StreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/
 import type { AgentToolDefinition, PluginServerContext } from "@getpaseo/plugin/server";
 import { z } from "zod";
 import { Store, digest } from "./store";
-import { cancelSignIn, change, read, signInLink } from "../shared/contracts";
+import { attention, cancelSignIn, change, read, signInLink } from "../shared/contracts";
 import { loopback } from "./tools";
 import { signInView } from "../client/sign-in-state";
 import { pluginCaller, type CallPlugin, type InvokePluginRpc } from "./call-plugin/index";
@@ -106,6 +106,14 @@ function plugin(
     // Agents Paseo no longer knows, and archived ones.
     gone?: string[];
     archived?: string[];
+    // Paseo 0.23: a handler's context.paseo stops working once the handler returns.
+    scoped?: boolean;
+    // Paseo 0.23 also gives plugins one that stays, as server.paseo.
+    serverPaseo?: boolean;
+    // What sending does, called before each send reaches the agent. Throw to fail it.
+    onSend?: (id: string, options: { messageId?: string }) => unknown;
+    // The plugin's own connection to the daemon doesn't open.
+    noSelf?: boolean;
   } = {},
 ) {
   const dir = deps.dir ?? mkdtempSync(join(tmpdir(), "tools-"));
@@ -113,6 +121,50 @@ function plugin(
   const store = new Store(dir);
   const hooks = new Map<string, Function>();
   const handlers = new Map<unknown, Function>();
+  const cards: unknown[] = [];
+  // Messages the proxy sent to agents.
+  const sent: Array<{ id: string; text: string; options: unknown }> = [];
+  const api = (check = () => {}) => ({
+    projects: { list: async () => ({ projects: [] }) },
+    workspaces: { ref: (id: string) => ({ refresh: async () => deps.workspaces?.[id] ?? null }) },
+    agents: {
+      ref: (id: string) => ({
+        timeline: {
+          append: async (item: unknown) => {
+            check();
+            cards.push({ id, item });
+          },
+        },
+        refresh: async () => {
+          check();
+          if (deps.gone?.includes(id)) return null;
+          const archivedAt = deps.archived?.includes(id) ? "2026-01-01T00:00:00Z" : null;
+          return { agent: { id, status: "idle", archivedAt } };
+        },
+        send: async (text: string, options: { messageId?: string }) => {
+          check();
+          await deps.onSend?.(id, options);
+          sent.push({ id, text, options });
+        },
+      }),
+    },
+  });
+  // The one hooks, agent tools and server.paseo share for the life of the plugin.
+  const paseo = api();
+  const agent = { id: "agent-1234567", title: "Docs helper", workspaceId: null, cwd: "/example/app" };
+  const ctx = { paseo, agent, signal: new AbortController().signal };
+  const rpc = async (contract: unknown, input: unknown) => {
+    if (!deps.scoped) return handlers.get(contract)!(input, ctx);
+    let open = true;
+    const check = () => {
+      if (!open) throw Error("Caller-scoped context.paseo cannot be used after its handler returned");
+    };
+    try {
+      return await handlers.get(contract)!(input, { ...ctx, paseo: api(check) });
+    } finally {
+      open = false;
+    }
+  };
   return import("../index.server").then(({ default: contribute }) => {
     const previous = process.env.PASEO_HOME;
     process.env.PASEO_HOME = dir;
@@ -127,39 +179,22 @@ function plugin(
             addHook(name: string, fn: Function) {
               hooks.set(name, fn);
             },
+            ...(deps.serverPaseo ? { paseo } : {}),
           } as unknown as PluginServerContext,
-          { call: deps.call ?? consumer("absent").call, setTimer: deps.setTimer },
+          {
+            call: deps.call ?? consumer("absent").call,
+            setTimer: deps.setTimer,
+            self: async () => {
+              if (deps.noSelf) throw Error("connect ECONNREFUSED");
+              return rpc(attention, {});
+            },
+          },
         )),
       );
     } finally {
       if (previous === undefined) delete process.env.PASEO_HOME;
       else process.env.PASEO_HOME = previous;
     }
-    const cards: unknown[] = [];
-    // Messages the proxy sent to agents.
-    const sent: Array<{ id: string; text: string; options: unknown }> = [];
-    const paseo = {
-      projects: { list: async () => ({ projects: [] }) },
-      workspaces: { ref: (id: string) => ({ refresh: async () => deps.workspaces?.[id] ?? null }) },
-      agents: {
-        ref: (id: string) => ({
-          timeline: { append: async (item: unknown) => cards.push({ id, item }) },
-          refresh: async () =>
-            deps.gone?.includes(id)
-              ? null
-              : {
-                  agent: {
-                    id,
-                    status: "idle",
-                    archivedAt: deps.archived?.includes(id) ? "2026-01-01T00:00:00Z" : null,
-                  },
-                },
-          send: async (text: string, options: unknown) => void sent.push({ id, text, options }),
-        }),
-      },
-    };
-    const agent = { id: "agent-1234567", title: "Docs helper", workspaceId: null, cwd: "/example/app" };
-    const ctx = { paseo, agent, signal: new AbortController().signal };
     const as = (id: string) => ({ ...ctx, agent: { ...agent, id } });
     async function open(extra: Record<string, unknown> = {}) {
       const request = { cwd: agent.cwd, workspaceId: null, purpose: "interactive", tools: [], ...extra };
@@ -170,7 +205,6 @@ function plugin(
       const tool = tools.find((t) => t.name === name)!;
       return tool.execute(tool.input.parse(input), as(by) as never);
     }
-    const rpc = (contract: unknown, input: unknown) => handlers.get(contract)!(input, ctx);
     const turnEnd = () => hooks.get("agent.turn.after")!({ agent, turnId: "turn" }, ctx);
     // An agent in a workspace: opens with its tools, calls them, and ends its turn.
     const inWorkspace = (workspaceId: string, id = "agent-" + workspaceId) => {
@@ -802,7 +836,15 @@ describe("the proxy takes the next step and tells the agent that asked", () => {
   }
   const trustIt = (p: Awaited<ReturnType<typeof setup>>, trust: Card) =>
     p.rpc(change, { action: "trust", scope: trust.item.data.scope, name: "cloud", id: trust.item.data.id });
+  const outbox = (dir: string) =>
+    JSON.parse(readFileSync(join(dir, "plugin-data/lerenn/paseo-mcp-proxy/next-step.json"), "utf8")).outbox;
   const signInCards = (p: { cards: unknown[] }) => (p.cards as Card[]).filter((c) => c.item.kind === "sign-in");
+  // Trusts the MCP and returns the link on the sign-in card that follows.
+  async function signInUrl(p: Awaited<ReturnType<typeof setup>>, trust: Card) {
+    await trustIt(p, trust);
+    await expect.poll(() => signInCards(p).length).toBe(1);
+    return signInCards(p)[0].item.data.url;
+  }
 
   it("trust starts the sign-in with its card, and the agent hears once when it connects", async () => {
     const p = await setup();
@@ -833,7 +875,7 @@ describe("the proxy takes the next step and tells the agent that asked", () => {
         text:
           "MCP Proxy: the user signed in to Cloud. It is connected with 1 tool, which you can reach now through " +
           "mcp_search and mcp_call. Continue the task that needed it.",
-        options: { activeTurnBehavior: "queue" },
+        options: { activeTurnBehavior: "queue", messageId: expect.any(String) },
       },
     ]);
   });
@@ -908,6 +950,76 @@ describe("the proxy takes the next step and tells the agent that asked", () => {
       .poll(() => second.sent.map((m) => m.id + ": " + m.text.split(".")[0]))
       .toEqual(["agent-1234567: MCP Proxy: the user signed in to Docs"]);
   });
+
+  // Paseo 0.23 closes an RPC's context.paseo when its handler returns; the screens poll, so the last one is closed.
+  for (const serverPaseo of [false, true])
+    it("reaches the agent though RPCs' context.paseo closes" + (serverPaseo ? ", with server.paseo" : ""), async () => {
+      const p = await setup({ scoped: true, serverPaseo, noSelf: true });
+      const { trust } = await added(p, await oauthMcp());
+      const url = await signInUrl(p, trust);
+      await p.rpc(read, { scope: "workspace:ws-a" });
+      await allow(url);
+      await expect
+        .poll(() => p.sent.map((m) => m.id + ": " + m.text.split(".")[0]))
+        .toEqual(["agent-site: MCP Proxy: the user signed in to Cloud"]);
+    });
+
+  it("before any hook ran, trust posts the sign-in card while its RPC's context.paseo is open", async () => {
+    const first = await setup({ scoped: true });
+    const { trust } = await added(first, await oauthMcp());
+    first.stop();
+    const second = await plugin({ dir: first.dir, workspaces: places, scoped: true, noSelf: true });
+    await second.rpc(read, { scope: "workspace:ws-a" });
+    await signInUrl(second, trust);
+    expect(signInCards(second).map((c) => c.id)).toEqual(["agent-site"]);
+  });
+
+  it("before any hook ran, an RPC sends what waits while its own context.paseo is open", async () => {
+    const first = await setup({ scoped: true, onSend: () => Promise.reject(Error("Connection lost")) });
+    const { trust } = await added(first, await oauthMcp());
+    const url = await signInUrl(first, trust);
+    await allow(url);
+    await expect.poll(() => outbox(first.dir).length).toBe(1);
+    first.stop();
+    const second = await plugin({ dir: first.dir, scoped: true, noSelf: true });
+    await second.rpc(read, { scope: "" });
+    expect(second.sent.map((m) => m.id)).toEqual(["agent-site"]);
+    expect(outbox(first.dir)).toEqual([]);
+  });
+
+  it("after a restart, a waiting message goes out with no hook, no screen open and no server.paseo", async () => {
+    const down = { scoped: true, noSelf: true, onSend: () => Promise.reject(Error("Connection lost")) };
+    const first = await setup(down);
+    const { trust } = await added(first, await oauthMcp());
+    const url = await signInUrl(first, trust);
+    await allow(url);
+    await expect.poll(() => outbox(first.dir).length).toBe(1);
+    first.stop();
+    const second = await plugin({ dir: first.dir, scoped: true });
+    await expect.poll(() => second.sent.map((m) => m.id), { timeout: 8000 }).toEqual(["agent-site"]);
+    expect(outbox(first.dir)).toEqual([]);
+  }, 12000);
+
+  it("keeps a message whose send failed, and sends it once Paseo takes it", async () => {
+    const ids: Array<string | undefined> = [];
+    const p = await setup({
+      noSelf: true,
+      onSend: (_id, { messageId }) => {
+        ids.push(messageId);
+        if (ids.length === 1) throw Error("Connection lost");
+      },
+    });
+    const { trust } = await added(p, await oauthMcp());
+    const url = await signInUrl(p, trust);
+    await allow(url);
+    await expect.poll(() => ids.length).toBe(1);
+    expect(p.sent).toEqual([]);
+    expect(outbox(p.dir)).toHaveLength(1);
+    // The next checks send it, under the same message ID, so Paseo drops it if the first did arrive.
+    await expect.poll(() => p.sent.length, { timeout: 12000 }).toBe(1);
+    expect(ids).toEqual([expect.any(String), ids[0]]);
+    expect(outbox(p.dir)).toEqual([]);
+  }, 15000);
 
   it("sends nothing to an archived or unknown agent; the card still shows the state", async () => {
     for (const deps of [{ archived: ["agent-site"] }, { gone: ["agent-site"] }]) {
