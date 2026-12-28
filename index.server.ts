@@ -1,7 +1,7 @@
 import { randomUUID } from "node:crypto";
 import { homedir } from "node:os";
 import { join, sep } from "node:path";
-import type { PluginServerContext } from "@getpaseo/plugin/server";
+import type { PluginHandlerContext, PluginServerContext } from "@getpaseo/plugin/server";
 import type { PaseoApi } from "@getpaseo/client";
 import type { RpcInput } from "@getpaseo/plugin";
 import {
@@ -29,10 +29,10 @@ import { invokePlugin } from "./server/daemon";
 import { pluginCaller, type CallPlugin } from "./server/call-plugin/index";
 import type { AttentionReporterOptions } from "./server/call-plugin/attention";
 
-// `deps` replaces the cross-plugin call and the resend timer in tests.
+// `deps` replaces the cross-plugin call, the resend timer and the call to its own RPC in tests.
 export default function contribute(
   server: PluginServerContext,
-  deps: { call?: CallPlugin; setTimer?: AttentionReporterOptions["setTimer"] } = {},
+  deps: { call?: CallPlugin; setTimer?: AttentionReporterOptions["setTimer"]; self?: () => Promise<unknown> } = {},
 ) {
   const home = process.env.PASEO_HOME || join(homedir(), ".paseo");
   const store = new Store(home);
@@ -40,7 +40,25 @@ export default function contribute(
   const endpoint = new Endpoint(rt, join(home, "plugin-data/lerenn/paseo-mcp-proxy/endpoint.key"));
   const signIns = new SignInAttention(rt, deps.call ?? pluginCaller(invokePlugin(home)), deps.setTimer);
   // Who asked for each trust and sign-in. Kept on disk so a restart mid-sign-in still reaches the agent.
-  const nextStep = new NextStep(join(home, "plugin-data/lerenn/paseo-mcp-proxy/next-step.json"));
+  const nextStep = new NextStep(
+    join(home, "plugin-data/lerenn/paseo-mcp-proxy/next-step.json"),
+    deps.self ?? (() => invokePlugin(home)("paseo-mcp-proxy", attention.name, {})),
+  );
+  // Paseo 0.23+ has an API for the plugin's whole life. On 0.22 the hooks bring one.
+  const lasting = (server as { paseo?: PaseoApi }).paseo;
+  if (lasting) nextStep.use(lasting);
+  // Every RPC that gets the Paseo API is registered here. Paseo 0.23 closes that API when the handler returns, so
+  // nothing keeps it: messages that still wait go out before the RPC ends.
+  type Handler = (input: unknown, context: PluginHandlerContext) => unknown;
+  const register = server.handle as (contract: unknown, handler: Handler) => void;
+  const handle = ((contract: unknown, handler: Handler) =>
+    register(contract, async (input, context) => {
+      try {
+        return await handler(input, context);
+      } finally {
+        await nextStep.during(context.paseo);
+      }
+    })) as PluginServerContext["handle"];
   const search = () => rt.toolMode() === "search";
   rt.onSignIn = (c, event) => nextStep.signIn(askKey(c.scope, c.d.name), event, search());
   let last = 0;
@@ -92,7 +110,10 @@ export default function contribute(
       nextStep.settled(askKey(c.scope, c.d.name), c.status, c.tools.length, search());
   };
   tick();
-  const timer = setInterval(tick, 3000);
+  const timer = setInterval(() => {
+    tick();
+    void nextStep.flush();
+  }, 3000);
   server.addHook("workspace.create.after", async (_event, { paseo }) => {
     nextStep.use(paseo);
     last = 0;
@@ -147,13 +168,11 @@ export default function contribute(
       ...(instructions.length ? { appendSystemPrompt: [...(request.appendSystemPrompt ?? []), ...instructions] } : {}),
     };
   });
-  server.handle(attention, async (_input, { paseo }) => {
-    nextStep.use(paseo);
+  handle(attention, async (_input, { paseo }) => {
     await discover(paseo);
     return { count: rt.attentionCount() };
   });
-  server.handle(read, async ({ scope, overview }, { paseo }) => {
-    nextStep.use(paseo);
+  handle(read, async ({ scope, overview }, { paseo }) => {
     await discover(paseo);
     if (scopeKind(scope) === "workspace" && !(await workspace(paseo, scope))) throw Error("Unknown workspace");
     if (scopeKind(scope) === "project" && !rt.projects.has(scope)) throw Error("Unknown project");
@@ -239,7 +258,7 @@ export default function contribute(
   // Agents change MCPs through here too, but what they add to a project or workspace waits for the user's trust.
   async function apply(
     { action, name, scope, id, server: d, key, clientSecret, callback, group }: RpcInput<typeof change>,
-    by: { agent?: boolean } = {},
+    by: { agent?: boolean; paseo?: PaseoApi } = {},
   ) {
     if (["setGroup", "addGroup", "renameGroup", "removeGroup"].includes(action)) {
       if (by.agent) throw Error("Only the user changes groups.");
@@ -291,7 +310,11 @@ export default function contribute(
         if (action === "disable" || action === "enable") store.setDisabled(scope, prev, action === "disable");
         if (action === "trust" && scope) {
           store.trust(store.approval(scope, prev), scope);
-          if (!by.agent) void afterTrust(scope, name);
+          if (!by.agent) {
+            const next = afterTrust(scope, name, by.paseo);
+            // Before any hook brought an API to keep, the RPC's own posts the card, so the RPC waits for it.
+            if (!nextStep.api()) await next;
+          }
         }
         if (action === "remove") {
           config.servers = config.servers.filter((s) => s.name !== name);
@@ -322,13 +345,10 @@ export default function contribute(
     rt.reconcile(scope);
     return {};
   }
-  server.handle(change, (input, { paseo }) => {
-    nextStep.use(paseo);
-    return apply(input);
-  });
+  handle(change, (input, { paseo }) => apply(input, { paseo }));
   // The user trusted an MCP an agent added: start its sign-in, with its card in that agent's chat, or tell the
   // agent it is ready. Only the first trust after the agent's request does anything.
-  async function afterTrust(scope: string, name: string) {
+  async function afterTrust(scope: string, name: string, paseo?: PaseoApi) {
     const key = askKey(scope, name);
     const ask = nextStep.trusted(key);
     if (!ask) return;
@@ -358,17 +378,17 @@ export default function contribute(
       const item = { ...signInCard, key: scope + "\n" + name, data: { scope, name, title, url } };
       // Every agent that asked gets the card in its chat. One appended mid-turn folds into the tool calls, so a busy
       // agent gets it when its turn ends.
+      const api = nextStep.api() ?? paseo;
       for (const agentId of ask.agents) {
         let busy = false;
         try {
-          const found = await nextStep.api()?.agents.ref(agentId).refresh();
+          const found = await api?.agents.ref(agentId).refresh();
           busy = found?.agent.status === "running";
         } catch {}
-        if (busy || !nextStep.api()) card(agentId, item);
+        if (busy || !api) card(agentId, item);
         else
-          await nextStep
-            .api()!
-            .agents.ref(agentId)
+          await api.agents
+            .ref(agentId)
             .timeline.append({
               type: "plugin",
               id: randomUUID(),
@@ -398,8 +418,7 @@ export default function contribute(
     for (const agentId of ask.agents) nextStep.tell(agentId, text);
   }
   // The attention row's button: a fresh link per press, or finish from the pasted callback address.
-  server.handle(signInLink, async ({ id, callback }, { paseo }) => {
-    nextStep.use(paseo);
+  handle(signInLink, async ({ id, callback }) => {
     const c = rt.connections.get(id);
     if (!c) throw Error("This MCP changed or was removed. Ask an agent to start the sign-in again.");
     const name = c.d.name;
@@ -414,8 +433,7 @@ export default function contribute(
     await signIns.relinked(id, loopback(url));
     return { url };
   });
-  server.handle(cancelSignIn, async ({ id }, { paseo }) => {
-    nextStep.use(paseo);
+  handle(cancelSignIn, async ({ id }) => {
     const c = rt.connections.get(id);
     const cancelled = !!c?.cancelSignIn();
     if (c && cancelled) rt.log(c.scope, c.d.name, "Sign-in cancelled");
